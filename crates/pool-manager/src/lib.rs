@@ -293,7 +293,7 @@ impl FailoverSet {
         self.endpoints
             .iter()
             .enumerate()
-            .find(|(i, _)| self.health[*i].cooldown_until.map_or(true, |until| until <= now))
+            .find(|(i, _)| self.health[*i].cooldown_until.is_none_or(|until| until <= now))
     }
 
     pub fn record_failure(&mut self, index: usize, now: UnixSeconds) {

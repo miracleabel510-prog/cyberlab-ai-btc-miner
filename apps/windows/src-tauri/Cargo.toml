@@ -13,7 +13,8 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde.workspace = true
 serde_json.workspace = true
-rusqlite = { version = "0.32", features = ["bundled"] }
+# 0.41 bundles SQLite 3.54.1, which fixes RUSTSEC-2026-0459 (CVE-2026-119375).
+rusqlite = { version = "0.41", features = ["bundled"] }
 ureq = "2.12"
 
 mining-core = { workspace = true, features = ["serde"] }

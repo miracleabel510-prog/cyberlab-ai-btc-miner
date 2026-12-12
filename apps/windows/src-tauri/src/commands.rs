@@ -432,7 +432,7 @@ pub async fn start_smart_session(state: State<'_, AppState>, input: SmartStartIn
     let stale = lock(&state.market)
         .0
         .as_ref()
-        .map_or(true, |r| r.currency != currency || now_unix().saturating_sub(r.fetched_at) > 15 * 60);
+        .is_none_or(|r| r.currency != currency || now_unix().saturating_sub(r.fetched_at) > 15 * 60);
     if stale {
         let state_ref: &AppState = &state;
         state_ref.refresh_market(&currency);

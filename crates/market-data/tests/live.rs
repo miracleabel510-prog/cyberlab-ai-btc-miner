@@ -20,7 +20,7 @@ struct Curl {
 impl Fetcher for Curl {
     fn get(&self, url: &str) -> Result<String, String> {
         let out = Command::new("curl")
-            .args(["-sS", "--fail-with-body", "--max-time", "25", "-A", "CyberLab-AI-Miner-CI/1.0", url])
+            .args(["-sS", "-L", "--max-redirs", "3", "--fail-with-body", "--max-time", "25", "-A", "CyberLab-AI-Miner-CI/1.0", url])
             .output()
             .map_err(|e| format!("curl: {e}"))?;
         let body = String::from_utf8_lossy(&out.stdout).to_string();

@@ -76,7 +76,7 @@ pub enum NetworkSource {
     ErgoExplorer,
 }
 
-pub const RAVENCOIN_BLOCKBOOK: &str = "https://blockbook.ravencoin.org/api";
+pub const RAVENCOIN_BLOCKBOOK: &str = "https://blockbook.ravencoin.org/api/";
 pub const ETC_BLOCKSCOUT_BLOCKS: &str = "https://etc.blockscout.com/api/v2/blocks?type=block";
 pub const ETC_BLOCKSCOUT_STATS: &str = "https://etc.blockscout.com/api/v2/stats";
 pub const ERGO_EXPLORER_BLOCKS: &str =
