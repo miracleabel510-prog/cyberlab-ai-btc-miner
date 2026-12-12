@@ -1,0 +1,13 @@
+[package]
+name = "mining-core"
+description = "Shared domain types: coins, algorithms, compute classes, time."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }

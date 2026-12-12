@@ -1,0 +1,29 @@
+[package]
+name = "cyberlab-miner-app"
+description = "CyberLab AI BTC Miner desktop application (Tauri 2)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+mining-core = { workspace = true, features = ["serde"] }
+algorithm-registry = { workspace = true, features = ["serde"] }
+session-manager = { workspace = true, features = ["serde"] }
+profitability-engine = { workspace = true, features = ["serde"] }
+smart-mining = { workspace = true, features = ["serde"] }
+pool-manager = { workspace = true, features = ["serde"] }
+wallet-manager = { workspace = true, features = ["serde"] }
+hardware-manager = { workspace = true, features = ["serde"] }
+mining-orchestrator = { workspace = true, features = ["serde"] }
+performance-monitor = { workspace = true, features = ["serde"] }
+security-manager = { workspace = true, features = ["serde"] }
+asic-manager = { workspace = true, features = ["serde"] }

@@ -1,0 +1,15 @@
+[package]
+name = "mining-orchestrator"
+description = "Launches pinned external miner backends, supervises them and verifies they exit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+serde = ["dep:serde", "mining-core/serde"]
+
+[dependencies]
+mining-core.workspace = true
+hashes.workspace = true
+serde = { workspace = true, optional = true }

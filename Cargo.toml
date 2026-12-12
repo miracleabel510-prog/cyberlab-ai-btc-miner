@@ -1,0 +1,49 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mining-core",
+    "crates/hashes",
+    "crates/algorithm-registry",
+    "crates/session-manager",
+    "crates/profitability-engine",
+    "crates/smart-mining",
+    "crates/pool-manager",
+    "crates/wallet-manager",
+    "crates/hardware-manager",
+    "crates/mining-orchestrator",
+    "crates/performance-monitor",
+    "crates/security-manager",
+    "crates/asic-manager",
+    "apps/windows/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+mining-core = { path = "crates/mining-core" }
+hashes = { path = "crates/hashes" }
+asic-manager = { path = "crates/asic-manager" }
+algorithm-registry = { path = "crates/algorithm-registry" }
+session-manager = { path = "crates/session-manager" }
+profitability-engine = { path = "crates/profitability-engine" }
+smart-mining = { path = "crates/smart-mining" }
+pool-manager = { path = "crates/pool-manager" }
+wallet-manager = { path = "crates/wallet-manager" }
+hardware-manager = { path = "crates/hardware-manager" }
+mining-orchestrator = { path = "crates/mining-orchestrator" }
+performance-monitor = { path = "crates/performance-monitor" }
+security-manager = { path = "crates/security-manager" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+# Keep the default `panic = "unwind"`: the orchestrator relies on `Drop`
+# to terminate miner processes if the app panics.

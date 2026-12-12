@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Core crates and schema (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Test core crates
+        run: >
+          cargo test
+          -p mining-core -p hashes -p algorithm-registry -p session-manager -p profitability-engine
+          -p smart-mining -p pool-manager -p wallet-manager -p hardware-manager
+          -p mining-orchestrator -p performance-monitor -p security-manager -p asic-manager
+          --all-features
+      - name: Clippy (core crates, warnings are errors)
+        run: >
+          cargo clippy --all-targets --all-features
+          -p mining-core -p hashes -p algorithm-registry -p session-manager -p profitability-engine
+          -p smart-mining -p pool-manager -p wallet-manager -p hardware-manager
+          -p mining-orchestrator -p performance-monitor -p security-manager -p asic-manager
+          -- -D warnings
+      - name: Schema tests
+        run: python tests/database/test_schema.py -v
+
+  desktop:
+    name: Desktop app (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install UI dependencies
+        working-directory: apps/windows
+        run: npm install
+      - name: Type-check and build UI
+        working-directory: apps/windows
+        run: npm run build
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets
+      - name: Build installer
+        working-directory: apps/windows
+        run: npm run tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installers
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/msi/*.msi
+          if-no-files-found: warn

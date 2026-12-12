@@ -1,0 +1,11 @@
+/target/
+node_modules/
+apps/windows/dist/
+apps/windows/src-tauri/gen/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+.env.local
+.DS_Store
+Thumbs.db
