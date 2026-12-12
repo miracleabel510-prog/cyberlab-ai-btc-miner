@@ -23,11 +23,11 @@ def main() -> None:
     seen = set()
     for path in sys.argv[1:]:
         try:
-            lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
+            text = open(path, encoding="utf-8", errors="replace").read()
         except OSError:
             continue
+        lines = re.sub(r"\x1b\[[0-9;]*m", "", text).splitlines()
         for i, line in enumerate(lines):
-            line = re.sub(r"\x1b\[[0-9;]*m", "", line)
             m = RUST_ERR.match(line)
             if m and not m.group(2).startswith(("aborting due to", "could not compile", "test failed")):
                 if m.group(1) == "warning" and "generated" in m.group(2):

@@ -39,8 +39,9 @@ fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) 
 
 fn compress(h: &mut [u64; 8], block: &[u8; 128], counter: u128, last: bool) {
     let mut m = [0u64; 16];
-    for (i, word) in block.chunks_exact(8).enumerate() {
-        m[i] = u64::from_le_bytes(word.try_into().expect("8-byte word"));
+    let (words, _) = block.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        m[i] = u64::from_le_bytes(*word);
     }
     let mut v = [0u64; 16];
     v[..8].copy_from_slice(h);

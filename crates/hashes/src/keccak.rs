@@ -84,17 +84,17 @@ fn sponge256(data: &[u8], domain_pad: u8) -> [u8; 32] {
     let mut state = [0u64; 25];
 
     let absorb = |state: &mut [u64; 25], block: &[u8; RATE]| {
-        for (i, lane) in block.chunks_exact(8).enumerate() {
-            state[i] ^= u64::from_le_bytes(lane.try_into().expect("8-byte chunk"));
+        let (lanes, _) = block.as_chunks::<8>();
+        for (i, lane) in lanes.iter().enumerate() {
+            state[i] ^= u64::from_le_bytes(*lane);
         }
         keccak_f1600(state);
     };
 
-    let mut chunks = data.chunks_exact(RATE);
-    for chunk in &mut chunks {
-        absorb(&mut state, chunk.try_into().expect("RATE-byte chunk"));
+    let (chunks, rest) = data.as_chunks::<RATE>();
+    for chunk in chunks {
+        absorb(&mut state, chunk);
     }
-    let rest = chunks.remainder();
     let mut last = [0u8; RATE];
     last[..rest.len()].copy_from_slice(rest);
     last[rest.len()] ^= domain_pad;
