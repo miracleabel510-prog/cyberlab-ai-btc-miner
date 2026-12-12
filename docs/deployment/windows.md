@@ -52,7 +52,11 @@ products, whether or not the wrapper is signed. Expect this and plan for it:
 1. Update the version in `Cargo.toml`, `apps/windows/package.json` and
    `apps/windows/src-tauri/tauri.conf.json`, and add a `## [x.y.z]` section to
    `CHANGELOG.md` stating, per coin, the registry status shipped.
-2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`.
+2. Tag and push: `git tag v0.2.0 && git push origin v0.2.0`. Without a
+   terminal: on GitHub, **Releases → Draft a new release → Choose a tag**,
+   type `v0.2.0`, pick **Create new tag on publish**, and publish. The
+   workflow then attaches the installers and checksums to that release
+   (allow about 20 minutes).
 3. The release workflow checks that the tag, the three versions and the
    changelog agree, runs the tests, builds the installers (signed if
    configured), generates an SPDX SBOM, and creates a **draft** release with

@@ -5,6 +5,14 @@ name: Release
 # software bill of materials. Nothing is published until a maintainer
 # reviews the draft and presses Publish.
 #
+# Two ways to start it:
+#   * push a tag:  git tag v0.2.0 && git push origin v0.2.0
+#   * on GitHub: Releases > Draft a new release > choose a tag > type
+#     v0.2.0 > "Create new tag on publish" > Publish release. The tag push
+#     runs this workflow, which attaches the installers to that release.
+# "Run workflow" on the Actions tab builds the installers as a download
+# without making a release.
+#
 # Code signing is optional and automatic: add the repository secrets
 #   WINDOWS_CERTIFICATE           base64 of a code-signing .pfx
 #   WINDOWS_CERTIFICATE_PASSWORD  its password
@@ -184,12 +192,22 @@ jobs:
             echo "The app never downloads mining programs. Get XMRig, T-Rex or TeamRedMiner from their official releases, check their hashes, and trust them in Settings."
           } >> notes.md
           cat notes.md
-      - name: Create the draft
+      - name: Create the draft, or add the files to a release made on GitHub
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          gh release create "$GITHUB_REF_NAME" assets/* \
-            --draft --verify-tag \
-            --title "CyberLab AI BTC Miner $VERSION" \
-            --notes-file notes.md
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "A release for $GITHUB_REF_NAME already exists; attaching the files to it."
+            gh release upload "$GITHUB_REF_NAME" assets/* --clobber
+            gh release view "$GITHUB_REF_NAME" --json body --jq .body > existing.md
+            if ! grep -q "Verify your download" existing.md; then
+              cat existing.md notes.md > combined.md
+              gh release edit "$GITHUB_REF_NAME" --notes-file combined.md
+            fi
+          else
+            gh release create "$GITHUB_REF_NAME" assets/* \
+              --draft --verify-tag \
+              --title "CyberLab AI BTC Miner $VERSION" \
+              --notes-file notes.md
+          fi
