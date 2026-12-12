@@ -100,7 +100,7 @@ impl Sha256 {
         let bit_len = self.length_bytes.wrapping_mul(8);
         let mut pad = vec![0x80u8];
         let pad_zeros = (55usize.wrapping_sub(self.buffered)) % 64;
-        pad.extend(std::iter::repeat(0).take(pad_zeros));
+        pad.extend(std::iter::repeat_n(0, pad_zeros));
         pad.extend_from_slice(&bit_len.to_be_bytes());
         let length_before = self.length_bytes;
         self.update(&pad);
