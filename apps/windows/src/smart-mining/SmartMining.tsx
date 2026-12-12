@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   api,
+  type MarketReport,
   type CalcInput,
   type CalcResult,
   type CoinId,
@@ -9,7 +10,7 @@ import {
 } from "../api";
 import { useAppData } from "../AppData";
 import { Banner, Card, Field, NumberInput, PageHead, Pill, errorText } from "../components/ui";
-import { STATUS_TEXT, STATUS_TONE, formatMoney, formatNumber, formatRate } from "../format";
+import { STATUS_TEXT, STATUS_TONE, formatMoney, formatNumber, formatRate, formatTime } from "../format";
 
 const UNITS = [
   { label: "H/s", factor: 1 },
@@ -109,7 +110,38 @@ export function SmartMining() {
   const [result, setResult] = useState<CalcResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [market, setMarket] = useState<MarketReport | null>(null);
   const currency = settings?.currency ?? "USD";
+
+  async function fillLive() {
+    setBusy(true);
+    setError(null);
+    try {
+      const report = await api.fetchMarket(false);
+      setMarket(report);
+      const now = Math.floor(Date.now() / 1000);
+      setRows((rs) =>
+        rs.map((r) => {
+          const s = report.snapshots.find((x) => x.coin === r.coin);
+          return s
+            ? {
+                ...r,
+                network_hashrate: s.network_hashrate,
+                block_reward: s.block_reward,
+                block_time_secs: s.block_time_secs,
+                price: s.price,
+                data_age_minutes: Math.max(0, Math.round((now - s.fetched_at) / 60)),
+                source: s.source,
+              }
+            : r;
+        }),
+      );
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   const update = (i: number, patch: Partial<CalcInput>) =>
     setRows((rs) => rs.map((r, j) => (j === i ? { ...r, ...patch } : r)));
@@ -136,10 +168,20 @@ export function SmartMining() {
         intro="Compares coins by net profit after electricity and pool fees, using the same engine and switching rules that will drive automatic switching. Hashrate alone never decides."
       />
       <Banner kind="info">
-        Live market feeds arrive in Phase 5. For now, enter network hashrate, block reward and price from a source you trust,
-        such as a block explorer or your pool's dashboard. Electricity uses your price from Settings:{" "}
+        Press <strong>Fill with live data</strong> to load prices from CoinGecko and network figures from xmrchain.net (Monero),
+        mempool.space (Bitcoin) and litecoinspace.org (Litecoin). Other coins have no free source yet, so type their figures
+        in. Block rewards leave out transaction fees, so estimates err low. Electricity uses your price from Settings:{" "}
         <strong>{formatMoney(settings?.electricity_price_per_kwh ?? 0, currency)}/kWh</strong>.
       </Banner>
+      {market && (
+        <p className="faint">
+          Live data from {formatTime(market.fetched_at)} in {market.currency}.
+          {market.errors
+            .filter((e) => rows.some((r) => r.coin === e.coin))
+            .map((e) => ` ${e.coin}: ${e.message}.`)
+            .join("")}
+        </p>
+      )}
       {error && <Banner kind="bad" onClose={() => setError(null)}>{error}</Banner>}
 
       {rows.map((r, i) => {
@@ -201,6 +243,9 @@ export function SmartMining() {
             <option key={c} value={c}>{c}</option>
           ))}
         </select>
+        <button className="btn" disabled={busy} onClick={() => void fillLive()}>
+          Fill with live data
+        </button>
         <button className="btn primary" disabled={busy} onClick={() => void calculate()}>
           {busy ? "Calculating…" : "Calculate"}
         </button>

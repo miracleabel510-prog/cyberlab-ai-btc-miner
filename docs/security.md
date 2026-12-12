@@ -14,6 +14,8 @@
 | Auditable | Append-only `audit_logs` (DB triggers). Logs shorten long identifiers and hide tokens. |
 | Minimal webview surface | Tauri capability `core:default` only: no shell, filesystem or process plugins. Strict CSP. |
 | ASICs on the local network only | The cgminer API has no authentication, so ASIC addresses must resolve to private IPv4 ranges. A miner is added only after it answers. The network scan covers one private /24, runs only when the user ticks a permission box and presses Scan, and is audited. Pool changes use the API's privileged commands, which stock firmware usually refuses; the app explains this instead of trying other ways in. |
+| Outbound requests | The app contacts the internet only for live market data: CoinGecko, xmrchain.net, mempool.space and litecoinspace.org, over HTTPS, at fixed URLs. That happens when you press **Fill with live data**, or every 15 minutes while a session runs with auto-stop turned on. Those services see your IP address. Results are cached, and implausible jumps are rejected. |
+| Automatic actions | The background monitor never starts a session. Inside a session you started, it may pause for a resource guard, resume a guard pause when conditions allow (re-running every start check), and stop when auto-stop is on and live data shows a loss. A pause you make yourself is never resumed automatically. |
 | Misleading data | The profit engine rejects non-finite values, data from the future and a hashrate larger than the network's. `SnapshotGuard` flags implausible jumps between updates. |
 
 ## Known gaps, tracked

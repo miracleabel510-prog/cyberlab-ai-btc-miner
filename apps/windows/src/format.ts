@@ -34,6 +34,11 @@ export function formatNumber(value: number | null | undefined, digits = 6): stri
   return value.toLocaleString(undefined, { maximumFractionDigits: digits });
 }
 
+export function formatMb(mb: number | null | undefined): string {
+  if (mb == null) return "—";
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb} MB`;
+}
+
 export function formatDuration(secs: number | null | undefined): string {
   if (secs == null) return "—";
   const h = Math.floor(secs / 3600);

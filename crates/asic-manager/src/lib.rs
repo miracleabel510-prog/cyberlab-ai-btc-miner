@@ -14,7 +14,7 @@
 //! * [`network`]: local-network-only addressing and the opt-in /24 scan.
 
 pub mod api;
-pub mod json;
+pub use json_lite as json;
 pub mod network;
 pub mod status;
 

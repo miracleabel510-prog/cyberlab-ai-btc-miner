@@ -4,7 +4,7 @@
 //!            Start (user)              ValidationPassed
 //!  STOPPED ─────────────► START REQUESTED ─────────────► MINING ◄──┐
 //!     ▲                        │ ValidationFailed          │  │     │ SwitchCompleted
-//!     │                        ▼                     Pause │  │ BeginSwitch
+//!     │                        ▼              Pause(user|guard) │  │ BeginSwitch
 //!     │                     FAILED ◄── WorkerExited ───────┘  ▼     │
 //!     │                        │                         SWITCHING ─┘
 //!     │ WorkersStopped         │ Reset / Stop
@@ -20,6 +20,9 @@
 //!   validation, so pool, wallet, hardware, backend and limits are always
 //!   checked first. Resuming from `Paused` re-validates.
 //! * `Stop` is accepted from every state and is idempotent.
+//! * A pause records who paused: the user, or a resource guard (on
+//!   battery, computer in use). Only guard pauses may be resumed
+//!   automatically, and only inside a session the user started.
 //! * In `Failed`, no worker is running: the controller must have stopped
 //!   or reaped it before reporting the failure.
 
@@ -51,6 +54,25 @@ impl fmt::Display for StopReason {
     }
 }
 
+/// Who paused a session.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(tag = "by", content = "detail", rename_all = "snake_case")
+)]
+pub enum PauseReason {
+    User,
+    /// A resource guard paused mining; the string says why.
+    Guard(String),
+}
+
+impl PauseReason {
+    pub fn is_guard(&self) -> bool {
+        matches!(self, PauseReason::Guard(_))
+    }
+}
+
 /// Session states.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(
@@ -62,7 +84,7 @@ pub enum SessionState {
     Stopped,
     StartRequested { coin: CoinId },
     Mining { coin: CoinId, since: UnixSeconds },
-    Paused { coin: CoinId },
+    Paused { coin: CoinId, reason: PauseReason },
     Switching { from: CoinId, to: CoinId },
     Stopping { reason: StopReason },
     Failed { reason: String },
@@ -97,7 +119,7 @@ impl SessionState {
         match self {
             SessionState::StartRequested { coin }
             | SessionState::Mining { coin, .. }
-            | SessionState::Paused { coin } => Some(*coin),
+            | SessionState::Paused { coin, .. } => Some(*coin),
             SessionState::Switching { to, .. } => Some(*to),
             _ => None,
         }
@@ -132,7 +154,7 @@ pub enum SessionEvent {
     Start(StartRequest),
     ValidationPassed { now: UnixSeconds },
     ValidationFailed(String),
-    Pause,
+    Pause(PauseReason),
     Resume,
     BeginSwitch { to: CoinId },
     SwitchCompleted { now: UnixSeconds },
@@ -150,7 +172,7 @@ impl SessionEvent {
             SessionEvent::Start(_) => "Start",
             SessionEvent::ValidationPassed { .. } => "ValidationPassed",
             SessionEvent::ValidationFailed(_) => "ValidationFailed",
-            SessionEvent::Pause => "Pause",
+            SessionEvent::Pause(_) => "Pause",
             SessionEvent::Resume => "Resume",
             SessionEvent::BeginSwitch { .. } => "BeginSwitch",
             SessionEvent::SwitchCompleted { .. } => "SwitchCompleted",
@@ -185,7 +207,7 @@ pub fn transition(state: &SessionState, event: &SessionEvent) -> Result<SessionS
 
     let next = match (state, event) {
         (S::Stopped | S::Failed { .. }, E::Start(req)) => S::StartRequested { coin: req.coin },
-        (S::Paused { coin }, E::Resume) => S::StartRequested { coin: *coin },
+        (S::Paused { coin, .. }, E::Resume) => S::StartRequested { coin: *coin },
 
         (S::StartRequested { coin }, E::ValidationPassed { now }) => S::Mining {
             coin: *coin,
@@ -195,7 +217,10 @@ pub fn transition(state: &SessionState, event: &SessionEvent) -> Result<SessionS
             reason: reason.clone(),
         },
 
-        (S::Mining { coin, .. }, E::Pause) => S::Paused { coin: *coin },
+        (S::Mining { coin, .. }, E::Pause(reason)) => S::Paused {
+            coin: *coin,
+            reason: reason.clone(),
+        },
 
         (S::Mining { coin, .. }, E::BeginSwitch { to }) if coin != to => S::Switching {
             from: *coin,
@@ -380,11 +405,22 @@ mod tests {
     #[test]
     fn resume_revalidates() {
         let mut s = started(CoinId::Xmr);
-        s.apply(E::Pause, 5).unwrap();
-        assert_eq!(s.state(), &S::Paused { coin: CoinId::Xmr });
+        s.apply(E::Pause(PauseReason::User), 5).unwrap();
+        assert_eq!(s.state(), &S::Paused { coin: CoinId::Xmr, reason: PauseReason::User });
         assert!(!s.state().may_have_live_workers());
         s.apply(E::Resume, 6).unwrap();
         assert_eq!(s.state(), &S::StartRequested { coin: CoinId::Xmr });
+    }
+
+    #[test]
+    fn pause_reasons_are_kept() {
+        let mut s = started(CoinId::Xmr);
+        s.apply(E::Pause(PauseReason::Guard("on battery".into())), 3).unwrap();
+        match s.state() {
+            S::Paused { reason, .. } => assert!(reason.is_guard()),
+            other => panic!("{other:?}"),
+        }
+        assert!(s.apply(E::Pause(PauseReason::User), 4).is_err(), "already paused");
     }
 
     #[test]
@@ -413,7 +449,7 @@ mod tests {
         assert_eq!(s.state(), &S::Stopped);
 
         let mut s = started(CoinId::Xmr);
-        s.apply(E::Pause, 3).unwrap();
+        s.apply(E::Pause(PauseReason::Guard("on battery".into())), 3).unwrap();
         s.apply(E::Stop(StopReason::UserRequested), 4).unwrap();
         s.apply(E::Stop(StopReason::AppClosing), 4).unwrap();
         assert_eq!(s.state(), &S::Stopping { reason: StopReason::UserRequested });

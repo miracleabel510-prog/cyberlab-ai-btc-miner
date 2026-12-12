@@ -17,7 +17,8 @@ use profitability_engine::{
 };
 use security_manager::{Actor, AuditAction, AuditEvent};
 use serde::{Deserialize, Serialize};
-use session_manager::StopReason;
+use performance_monitor::guards;
+use session_manager::{PauseReason, StopReason};
 use smart_mining::{decide, rank, Candidate, Decision, MiningContext, Preferences, Ranking, SwitchPolicy};
 use std::path::PathBuf;
 use tauri::State;
@@ -323,11 +324,12 @@ pub async fn trust_backend(state: State<'_, AppState>, path: String, sha256: Str
 
 #[tauri::command]
 pub async fn start_session(state: State<'_, AppState>, input: StartInput) -> CmdResult<StatusView> {
+    let readings = hardware_manager::read_system();
     let mut controller = lock(&state.controller);
     let conn = lock(&state.db);
     let settings = db::load_settings(&conn).map_err(err)?;
     let hardware = state.hardware_report();
-    let result = controller.start(&conn, &settings, &hardware, input);
+    let result = controller.start(&conn, &settings, &hardware, &readings, input);
     match &result {
         Ok(s) => state.log.info(&format!("session started: {}", s.label)),
         Err(e) => state.log.warn(&format!("start rejected: {e}")),
@@ -339,16 +341,17 @@ pub async fn start_session(state: State<'_, AppState>, input: StartInput) -> Cmd
 pub async fn pause_session(state: State<'_, AppState>) -> CmdResult<StatusView> {
     let mut controller = lock(&state.controller);
     let conn = lock(&state.db);
-    controller.pause(&conn)
+    controller.pause(&conn, PauseReason::User)
 }
 
 #[tauri::command]
 pub async fn resume_session(state: State<'_, AppState>) -> CmdResult<StatusView> {
+    let readings = hardware_manager::read_system();
     let mut controller = lock(&state.controller);
     let conn = lock(&state.db);
     let settings = db::load_settings(&conn).map_err(err)?;
     let hardware = state.hardware_report();
-    controller.resume(&conn, &settings, &hardware)
+    controller.resume(&conn, &settings, &hardware, &readings)
 }
 
 #[tauri::command]
@@ -362,13 +365,52 @@ pub async fn stop_session(state: State<'_, AppState>) -> CmdResult<StatusView> {
     result
 }
 
+/// The background monitor keeps the status current; this only reads it.
 #[tauri::command]
-pub async fn get_status(state: State<'_, AppState>) -> CmdResult<StatusView> {
-    let mut controller = lock(&state.controller);
-    let conn = lock(&state.db);
-    let settings = db::load_settings(&conn).map_err(err)?;
-    controller.poll(&conn, &settings);
-    Ok(controller.status())
+pub fn get_status(state: State<'_, AppState>) -> CmdResult<StatusView> {
+    Ok(lock(&state.controller).status())
+}
+
+// ------------------------------------------------------- system and market
+
+#[derive(Serialize)]
+pub struct SystemView {
+    readings: hardware_manager::SystemReadings,
+    required_free_mb: u64,
+    randomx_mode: guards::RandomxMode,
+    blockers: Vec<String>,
+}
+
+#[tauri::command]
+pub fn get_system(state: State<'_, AppState>) -> CmdResult<SystemView> {
+    let readings = hardware_manager::read_system();
+    let settings = db::load_settings(&lock(&state.db)).map_err(err)?;
+    let g = settings.guard_settings();
+    Ok(SystemView {
+        blockers: guards::start_blockers(&readings, &g),
+        readings,
+        required_free_mb: g.required_free_mb,
+        randomx_mode: settings.randomx_mode,
+    })
+}
+
+/// Live prices and network data. Served from a cache younger than five
+/// minutes (one minute with `force`) to respect the sources' rate limits.
+#[tauri::command]
+pub async fn fetch_market_data(state: State<'_, AppState>, force: bool) -> CmdResult<market_data::MarketReport> {
+    let currency = db::load_settings(&lock(&state.db)).map_err(err)?.currency;
+    let max_age = if force { 60 } else { 5 * 60 };
+    let cached = lock(&state.market)
+        .0
+        .clone()
+        .filter(|r| r.currency == currency && now_unix().saturating_sub(r.fetched_at) < max_age);
+    if let Some(report) = cached {
+        return Ok(report);
+    }
+    let state_ref: &AppState = &state;
+    // Blocking HTTP on a runtime worker is acceptable here: a handful of
+    // requests with a 12-second timeout, started by a button press.
+    Ok(state_ref.refresh_market(&currency))
 }
 
 #[tauri::command]

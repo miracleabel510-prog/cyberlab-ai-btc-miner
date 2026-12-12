@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, type CoinId, type PoolRecord, type WalletRecord } from "../api";
+import { api, type CoinId, type PoolRecord, type SystemView, type WalletRecord } from "../api";
 import { useAppData } from "../AppData";
 import type { PageId } from "../App";
 import { Banner, Card, Field, PageHead, Pill, Stat, errorText } from "../components/ui";
-import { formatDuration, formatMoney, formatRate, stateCoin, stateTone } from "../format";
+import { formatDuration, formatMb, formatMoney, formatRate, stateCoin, stateTone } from "../format";
 
 export function Dashboard({ go }: { go: (p: PageId) => void }) {
   const { status, setStatus, settings, coins, hardware } = useAppData();
@@ -14,6 +14,14 @@ export function Dashboard({ go }: { go: (p: PageId) => void }) {
   const [walletId, setWalletId] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [system, setSystem] = useState<SystemView | null>(null);
+
+  useEffect(() => {
+    const load = () => void api.system().then(setSystem).catch(() => undefined);
+    load();
+    const id = window.setInterval(() => !document.hidden && load(), 10_000);
+    return () => window.clearInterval(id);
+  }, [settings]);
 
   useEffect(() => {
     void (async () => {
@@ -70,6 +78,27 @@ export function Dashboard({ go }: { go: (p: PageId) => void }) {
     { ok: pools.some((p) => p.coin === "XMR"), text: "A Monero pool is configured", page: "pools" },
     { ok: wallets.some((w) => w.coin === "XMR"), text: "A Monero payout address is saved", page: "pools" },
   ];
+  if (system) {
+    const free = system.readings.available_memory_mb;
+    checklist.push({
+      ok: free == null || free >= system.required_free_mb,
+      text:
+        free == null
+          ? "Free memory could not be read"
+          : `Free memory ${formatMb(free)} of ${formatMb(system.readings.total_memory_mb)}; XMRig needs about ${formatMb(system.required_free_mb)} (${system.randomx_mode} mode)`,
+      page: "settings",
+    });
+    if (system.readings.on_ac_power != null) {
+      const onBattery = !system.readings.on_ac_power;
+      checklist.push({
+        ok: !(onBattery && settings.pause_on_battery),
+        text: onBattery
+          ? `On battery${system.readings.battery_percent != null ? ` (${system.readings.battery_percent}%)` : ""}${settings.pause_on_battery ? ": mining waits for mains power" : ""}`
+          : "On mains power",
+        page: "settings",
+      });
+    }
+  }
 
   const canStart = (s.state === "stopped" || s.state === "failed") && !!poolId && !!walletId && runnable.length > 0;
 
@@ -103,7 +132,9 @@ export function Dashboard({ go }: { go: (p: PageId) => void }) {
             : s.state === "mining"
               ? `Session #${status.session_id} · XMRig PID ${status.worker_pid ?? "—"} · ${live?.pool ?? "connecting…"}`
               : s.state === "paused"
-                ? "Paused: the miner is stopped. Resume re-checks everything before starting again."
+                ? s.reason.by === "guard"
+                  ? `Paused automatically: ${s.reason.detail}. Mining continues on its own when that changes.`
+                  : "Paused: the miner is stopped. Resume re-checks everything before starting again."
                 : "Nothing is running."
         }
         actions={

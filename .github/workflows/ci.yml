@@ -21,16 +21,16 @@ jobs:
       - name: Test core crates
         run: >
           cargo test
-          -p mining-core -p hashes -p algorithm-registry -p session-manager -p profitability-engine
+          -p mining-core -p hashes -p json-lite -p algorithm-registry -p session-manager -p profitability-engine
           -p smart-mining -p pool-manager -p wallet-manager -p hardware-manager
-          -p mining-orchestrator -p performance-monitor -p security-manager -p asic-manager
+          -p mining-orchestrator -p performance-monitor -p security-manager -p asic-manager -p market-data
           --all-features
       - name: Clippy (core crates, warnings are errors)
         run: >
           cargo clippy --all-targets --all-features
-          -p mining-core -p hashes -p algorithm-registry -p session-manager -p profitability-engine
+          -p mining-core -p hashes -p json-lite -p algorithm-registry -p session-manager -p profitability-engine
           -p smart-mining -p pool-manager -p wallet-manager -p hardware-manager
-          -p mining-orchestrator -p performance-monitor -p security-manager -p asic-manager
+          -p mining-orchestrator -p performance-monitor -p security-manager -p asic-manager -p market-data
           -- -D warnings
       - name: Schema tests
         run: python tests/database/test_schema.py -v

@@ -12,6 +12,10 @@
 //! Every external command runs with a timeout, and the parsers are pure
 //! functions tested against captured output.
 
+pub mod system;
+
+pub use system::{read_system, SystemReadings};
+
 use mining_core::ComputeClass;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

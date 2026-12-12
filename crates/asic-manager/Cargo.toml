@@ -11,4 +11,5 @@ serde = ["dep:serde", "mining-core/serde"]
 
 [dependencies]
 mining-core.workspace = true
+json-lite.workspace = true
 serde = { workspace = true, optional = true }

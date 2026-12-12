@@ -4,6 +4,9 @@
 //!   127.0.0.1, used to read a backend's local statistics API.
 //! * [`ResourceLimits`]: thermal and power safeguards evaluated against
 //!   each sample. A breach makes the controller stop the session.
+//! * [`guards`]: free memory, battery and idle-time rules for laptops.
+
+pub mod guards;
 
 use mining_core::UnixSeconds;
 use std::io::{Read, Write};

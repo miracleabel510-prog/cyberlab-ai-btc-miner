@@ -27,6 +27,8 @@ pub struct XmrigConfig {
     pub api_token: String,
     /// 1% is the minimum official XMRig builds accept.
     pub donate_level: u8,
+    /// "auto", "fast" or "light".
+    pub randomx_mode: &'static str,
 }
 
 impl XmrigConfig {
@@ -46,6 +48,7 @@ impl XmrigConfig {
             format!("--http-port={}", self.api_port),
             format!("--http-access-token={}", self.api_token),
             "--print-time=60".to_string(),
+            format!("--randomx-mode={}", self.randomx_mode),
         ];
         if self.tls {
             args.push("--tls".to_string());
@@ -70,6 +73,7 @@ mod tests {
             api_port: 18088,
             api_token: "tok".into(),
             donate_level: 1,
+            randomx_mode: "auto",
         }
     }
 
@@ -81,6 +85,7 @@ mod tests {
         assert!(a.contains(&"--http-host=127.0.0.1".to_string()));
         assert!(a.contains(&"--cpu-max-threads-hint=50".to_string()));
         assert!(!a.contains(&"--tls".to_string()));
+        assert!(a.contains(&"--randomx-mode=auto".to_string()));
         let tls = XmrigConfig { tls: true, ..cfg() }.args();
         assert!(tls.contains(&"--tls".to_string()));
     }

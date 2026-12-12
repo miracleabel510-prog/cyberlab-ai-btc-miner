@@ -68,6 +68,11 @@ let settings: Settings = {
   stop_when_unprofitable: true,
   max_temperature_c: 85,
   xmrig_path: "C:\\Tools\\xmrig-6.22.2\\xmrig.exe",
+  randomx_mode: "auto",
+  pause_on_battery: true,
+  mine_only_when_idle: false,
+  idle_minutes: 5,
+  auto_stop_unprofitable: false,
 };
 
 let pools: PoolRecord[] = [
@@ -272,7 +277,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         log("session_started", `session #2 ${a.input.coin} worker PID 10432`);
         return liveStatus();
       case "pause_session":
-        status = { ...status, state: { state: "paused", coin: "XMR" }, label: "PAUSED", worker_pid: null, live: null };
+        status = { ...status, state: { state: "paused", coin: "XMR", reason: { by: "user" } }, label: "PAUSED", worker_pid: null, live: null };
         return status;
       case "resume_session":
         startedAt = now();
@@ -293,6 +298,26 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         return audit;
       case "estimate_profitability":
         return estimate(a.inputs);
+      case "get_system": {
+        const required = settings.randomx_mode === "light" ? 400 : 2600;
+        const free = 410;
+        return {
+          readings: { total_memory_mb: 3993, available_memory_mb: free, on_ac_power: true, battery_percent: 87, idle_secs: 2 },
+          required_free_mb: required,
+          randomx_mode: settings.randomx_mode,
+          blockers: free < required ? [`only ${free} MB of memory is free and the miner needs about ${(required / 1024).toFixed(1)} GB. Close other programs, or choose light mode in Settings`] : [],
+        };
+      }
+      case "fetch_market_data":
+        return {
+          currency: settings.currency,
+          fetched_at: now(),
+          snapshots: [
+            { coin: "XMR", network_hashrate: 5.68e9, block_reward: 0.6, block_time_secs: 120, price: 150, fetched_at: now(), source: "xmrchain.net · prices CoinGecko (demo figures)" },
+            { coin: "BTC", network_hashrate: 9.3e20, block_reward: 3.125, block_time_secs: 600, price: 100000, fetched_at: now(), source: "mempool.space · prices CoinGecko (demo figures)" },
+          ],
+          errors: [{ coin: "RVN", message: "no free live network source for RVN yet; enter its figures by hand" }],
+        };
       case "list_asics":
         return asics;
       case "asic_statuses":

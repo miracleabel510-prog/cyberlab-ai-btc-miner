@@ -1,5 +1,6 @@
 //! User settings, stored as JSON in `app_settings`.
 
+use performance_monitor::guards::{GuardSettings, RandomxMode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -23,6 +24,16 @@ pub struct Settings {
     pub max_temperature_c: Option<f64>,
     /// Path of a trusted XMRig executable.
     pub xmrig_path: Option<String>,
+    /// RandomX memory mode: fast needs about 2.5 GB free, light about 400 MB.
+    pub randomx_mode: RandomxMode,
+    /// Pause on battery and continue on mains power.
+    pub pause_on_battery: bool,
+    /// Pause while the computer is in use; continue after `idle_minutes`.
+    pub mine_only_when_idle: bool,
+    pub idle_minutes: u32,
+    /// While mining, check live prices every 15 minutes and stop if the
+    /// current coin loses money after electricity and fees.
+    pub auto_stop_unprofitable: bool,
 }
 
 impl Default for Settings {
@@ -40,6 +51,11 @@ impl Default for Settings {
             stop_when_unprofitable: true,
             max_temperature_c: Some(85.0),
             xmrig_path: None,
+            randomx_mode: RandomxMode::Auto,
+            pause_on_battery: true,
+            mine_only_when_idle: false,
+            idle_minutes: 5,
+            auto_stop_unprofitable: false,
         }
     }
 }
@@ -72,12 +88,24 @@ impl Settings {
                 return Err("maximum electricity cost must be zero or more".into());
             }
         }
+        if !(1..=240).contains(&self.idle_minutes) {
+            return Err("idle time must be between 1 and 240 minutes".into());
+        }
         if let Some(t) = self.max_temperature_c {
             if !(t.is_finite() && (40.0..=110.0).contains(&t)) {
                 return Err("temperature limit must be between 40 and 110 °C".into());
             }
         }
         Ok(())
+    }
+
+    pub fn guard_settings(&self) -> GuardSettings {
+        GuardSettings {
+            required_free_mb: self.randomx_mode.required_free_mb(),
+            pause_on_battery: self.pause_on_battery,
+            mine_only_when_idle: self.mine_only_when_idle,
+            idle_minutes: self.idle_minutes,
+        }
     }
 
     pub fn electricity_cost_per_day(&self, watts: f64) -> f64 {
@@ -102,6 +130,7 @@ mod tests {
             Settings { cpu_priority: 6, ..Settings::default() },
             Settings { electricity_price_per_kwh: f64::NAN, ..Settings::default() },
             Settings { max_temperature_c: Some(200.0), ..Settings::default() },
+            Settings { idle_minutes: 0, ..Settings::default() },
         ];
         for s in bad {
             assert!(s.validate().is_err(), "{s:?}");
@@ -113,5 +142,7 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"currency":"NGN"}"#).unwrap();
         assert_eq!(s.currency, "NGN");
         assert_eq!(s.cpu_threads_percent, 50);
+        assert_eq!(s.randomx_mode, RandomxMode::Auto);
+        assert!(s.pause_on_battery);
     }
 }

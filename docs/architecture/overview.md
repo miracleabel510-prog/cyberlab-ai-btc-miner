@@ -75,10 +75,31 @@ STOPPED ─Start(user)─► START REQUESTED ─validated─► MINING ─Pause�
 * On launch, sessions left open by a crash are closed as failed, and the user
   is told the PID, which may still be running.
 
+## Background monitor
+
+A thread started at launch runs every 2 seconds. Each tick it reads the
+system (free memory, mains power, idle time), checks the worker and its local
+API, records metrics, and applies the resource guards. With auto-stop on, it
+also refreshes live market data every 15 minutes and evaluates the running
+coin with the Smart Mining policy. The UI only reads the status, so
+monitoring continues while the window is hidden.
+
+## Live market data
+
+`market-data` fetches prices for every coin in one CoinGecko call, then
+network data per coin from its own source. Block rewards come from emission
+schedules (Monero's 0.6 XMR tail emission; Bitcoin and Litecoin halvings) and
+leave out fees, so estimates err low. Each new figure is checked against the
+previous one by `SnapshotGuard`; an implausible jump keeps the old figure
+and reports why. HTTP sits behind a `Fetcher` trait, so parsers and
+assembly are tested with canned replies.
+
 ## Concurrency
 
-`AppState` holds three mutexes. They are always locked in the same order,
-**controller → db → hardware**, to rule out deadlocks. Commands that may block
+`AppState`'s mutexes are always locked in the same order,
+**controller → db → hardware → asic_sampled**, to rule out deadlocks. The
+market cache is only locked on its own, and network calls never run while a
+lock is held. Commands that may block
 (process control, hashing, hardware queries, HTTP to the miner) are `async` so
 they run off the UI thread. Mutex poisoning is recovered from, so shutdown
 still works after a panic, and dropping a `ManagedWorker` kills its process.

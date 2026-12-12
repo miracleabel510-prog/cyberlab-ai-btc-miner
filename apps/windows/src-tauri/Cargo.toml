@@ -14,6 +14,7 @@ tauri = { version = "2", features = [] }
 serde.workspace = true
 serde_json.workspace = true
 rusqlite = { version = "0.32", features = ["bundled"] }
+ureq = "2.12"
 
 mining-core = { workspace = true, features = ["serde"] }
 algorithm-registry = { workspace = true, features = ["serde"] }
@@ -27,3 +28,4 @@ mining-orchestrator = { workspace = true, features = ["serde"] }
 performance-monitor = { workspace = true, features = ["serde"] }
 security-manager = { workspace = true, features = ["serde"] }
 asic-manager = { workspace = true, features = ["serde"] }
+market-data = { workspace = true, features = ["serde"] }

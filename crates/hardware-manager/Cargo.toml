@@ -12,3 +12,11 @@ serde = ["dep:serde", "mining-core/serde"]
 [dependencies]
 mining-core.workspace = true
 serde = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

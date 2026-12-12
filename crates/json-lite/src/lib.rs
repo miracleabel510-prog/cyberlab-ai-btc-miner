@@ -1,4 +1,4 @@
-//! A small, forgiving JSON reader for miner API replies.
+//! A small, forgiving JSON reader for miner and market-data APIs.
 //!
 //! Miner firmware is not always strict. This parser accepts:
 //! * a trailing NUL terminator and whitespace (cgminer appends `\0`);

@@ -6,6 +6,7 @@ mod commands;
 mod controller;
 mod db;
 mod logging;
+mod market_http;
 mod settings;
 mod state;
 mod xmrig_api;
@@ -47,6 +48,21 @@ fn main() {
             );
 
             app.manage(state::AppState::new(conn, log, notice));
+
+            // Background monitor: miner health, stats, resource guards and
+            // auto-stop. It never starts a session; it only acts on one the
+            // user started.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let Some(state) = handle.try_state::<state::AppState>() else {
+                    continue;
+                };
+                if state.is_shut_down() {
+                    break;
+                }
+                state.tick();
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -79,6 +95,8 @@ fn main() {
             commands::list_sessions,
             commands::list_audit,
             commands::estimate_profitability,
+            commands::get_system,
+            commands::fetch_market_data,
             asics::list_asics,
             asics::add_asic,
             asics::remove_asic,

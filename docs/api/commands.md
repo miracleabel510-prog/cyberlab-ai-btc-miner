@@ -16,7 +16,9 @@ wrapped in `apps/windows/src/api.ts`. Errors are plain strings meant for the use
 | `trust_backend` | `path`, `sha256` | `Settings` | Re-hashes; must equal the inspected hash |
 | `start_session` | `input {coin, pool_id, wallet_id}` | `StatusView` | Runs every start check |
 | `pause_session` / `resume_session` / `stop_session` | — | `StatusView` | Resume re-validates |
-| `get_status` | — | `StatusView` | Polls the worker and its local API; records metrics every 30 s |
+| `get_status` | — | `StatusView` | Reads the status kept current by the background monitor |
+| `get_system` | — | `SystemView` | Free memory, power, idle time, and what would block a start |
+| `fetch_market_data` | `force` | `MarketReport` | Live prices and network data; cached 5 min (1 min with `force`) |
 | `dismiss_notice` | — | `StatusView` | |
 | `list_sessions` | `limit` | `SessionRecord[]` | |
 | `list_audit` | `limit` | `AuditRow[]` | |

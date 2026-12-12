@@ -1,10 +1,13 @@
 //! Shared application state.
 //!
 //! Lock order, always: controller → db → hardware → asic_sampled.
+//! `market` is only ever locked on its own, briefly.
 
-use crate::controller::Controller;
+use crate::controller::{Controller, GuardAction};
 use crate::logging::Logger;
 use hardware_manager::DetectionReport;
+use market_data::MarketReport;
+use mining_core::{now_unix, CoinId, UnixSeconds};
 use rusqlite::Connection;
 use security_manager::{Actor, AuditAction, AuditEvent};
 use std::collections::HashMap;
@@ -17,6 +20,8 @@ pub struct AppState {
     pub hardware: Mutex<Option<DetectionReport>>,
     /// When each ASIC was last sampled into the database.
     pub asic_sampled: Mutex<HashMap<i64, u64>>,
+    /// Latest live market data, and when a fetch was last attempted.
+    pub market: Mutex<(Option<MarketReport>, UnixSeconds)>,
     pub log: Logger,
     shut_down: AtomicBool,
 }
@@ -33,6 +38,7 @@ impl AppState {
             controller: Mutex::new(Controller::new(notice)),
             hardware: Mutex::new(None),
             asic_sampled: Mutex::new(HashMap::new()),
+            market: Mutex::new((None, 0)),
             log,
             shut_down: AtomicBool::new(false),
         }
@@ -45,6 +51,94 @@ impl AppState {
             *guard = Some(hardware_manager::detect());
         }
         guard.clone().unwrap_or_default()
+    }
+
+    pub fn is_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::SeqCst)
+    }
+
+    /// Fetch live market data for every coin, keeping the previous value
+    /// for any coin whose new figures jump implausibly.
+    pub fn refresh_market(&self, currency: &str) -> MarketReport {
+        let now = now_unix();
+        lock(&self.market).1 = now;
+        let fetcher = crate::market_http::HttpFetcher::new();
+        let mut report = market_data::fetch_market(&fetcher, &CoinId::ALL, currency, now);
+        let mut cache = lock(&self.market);
+        if let Some(previous) = cache.0.as_ref().filter(|p| p.currency == report.currency) {
+            let guard = smart_mining::SnapshotGuard::default();
+            let mut kept = Vec::new();
+            for snap in report.snapshots.iter_mut() {
+                if let smart_mining::SnapshotVerdict::Suspicious(why) = guard.check(previous.snapshot(snap.coin), snap) {
+                    if let Some(old) = previous.snapshot(snap.coin) {
+                        kept.push((snap.coin, why));
+                        *snap = old.clone();
+                    }
+                }
+            }
+            for (coin, why) in kept {
+                report.errors.push(market_data::CoinError {
+                    coin,
+                    message: format!("new data looked wrong ({why}); kept the previous figures"),
+                });
+            }
+        }
+        cache.0 = Some(report.clone());
+        report
+    }
+
+    /// Background work every few seconds: watch the miner, record stats,
+    /// apply resource guards and, if enabled, the unprofitable auto-stop.
+    pub fn tick(&self) {
+        if self.is_shut_down() {
+            return;
+        }
+        let readings = hardware_manager::read_system();
+
+        // Live data for auto-stop: fetched with no lock held.
+        let (auto_stop, currency) = {
+            let conn = lock(&self.db);
+            let s = crate::db::load_settings(&conn).unwrap_or_default();
+            (s.auto_stop_unprofitable, s.currency)
+        };
+        if auto_stop && lock(&self.controller).current_coin().is_some() {
+            let (stale, last_try) = {
+                let m = lock(&self.market);
+                let age = m.0.as_ref().map_or(u64::MAX, |r| now_unix().saturating_sub(r.fetched_at));
+                (age > 15 * 60, m.1)
+            };
+            if stale && now_unix().saturating_sub(last_try) > 5 * 60 {
+                let report = self.refresh_market(&currency);
+                self.log.info(&format!(
+                    "live market data: {} coin(s), {} problem(s)",
+                    report.snapshots.len(),
+                    report.errors.len()
+                ));
+            }
+        }
+        let market = lock(&self.market).0.clone();
+
+        let mut controller = lock(&self.controller);
+        if self.is_shut_down() {
+            return;
+        }
+        let conn = lock(&self.db);
+        let settings = crate::db::load_settings(&conn).unwrap_or_default();
+        controller.poll(&conn, &settings);
+        match controller.apply_guards(&conn, &settings, &readings) {
+            GuardAction::Paused(reason) => self.log.info(&format!("paused automatically: {reason}")),
+            GuardAction::ResumeWanted => {
+                let hardware = self.hardware_report();
+                match controller.resume(&conn, &settings, &hardware, &readings) {
+                    Ok(_) => self.log.info("resumed automatically"),
+                    Err(e) => self.log.warn(&format!("automatic resume failed: {e}")),
+                }
+            }
+            GuardAction::None => {}
+        }
+        if let Some(report) = market {
+            controller.apply_market(&conn, &settings, &report);
+        }
     }
 
     /// Stop any mining and record the shutdown. Safe to call repeatedly.

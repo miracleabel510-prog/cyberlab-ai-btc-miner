@@ -4,11 +4,12 @@ A Windows desktop app for managing cryptocurrency mining with explicit user
 control. It has manual mining, a profitability engine for Smart Mining, and a
 registry that only claims the support it actually has.
 
-> **Status: Phases 1–2.** The app mines **Monero (XMR) on the CPU through
-> XMRig**, and **monitors ASICs** (Bitcoin, Litecoin, Dogecoin and other ASIC
-> coins) on your local network through the cgminer API. Both are marked
-> *experimental* until verified end to end on reference hardware. Every coin
-> is listed with its true status.
+> **Status: Phases 1, 2, 5 and the CPU half of 4.** The app mines **Monero
+> (XMR) on the CPU through XMRig**, **monitors ASICs** on your local network
+> through the cgminer API, protects laptops (memory, battery, idle-only
+> mining) and fetches **live prices and network data** for Smart Mining.
+> Mining and ASIC support stay *experimental* until verified end to end on
+> reference hardware. Every coin is listed with its true status.
 
 ## What it does today
 
@@ -21,7 +22,8 @@ registry that only claims the support it actually has.
 | Payouts | Full validation with checksums: Monero, Bitcoin (legacy, P2SH, SegWit, Taproot), Litecoin, Dogecoin. Seed phrases and private keys are refused. |
 | Hardware | CPU and GPU detection with Windows tools and `nvidia-smi`. |
 | ASICs | Add miners by local IP (or find them with an opt-in scan of one private /24). Live hashrate, shares, hardware errors, temperatures, fans and pools over the cgminer API on port 4028; switch pools where the firmware allows. |
-| Smart Mining | Net-profit engine, ranking, and switching policy (thresholds, minimum interval, cooldowns, no switch mid-share, manual override, electricity cap). In Phase 1 it powers a calculator; live market feeds and automatic switching come in Phase 5. |
+| Smart Mining | Net-profit engine, ranking and switching policy (thresholds, minimum interval, cooldowns, no switch mid-share, manual override, electricity cap). Live data: prices from CoinGecko, network figures from xmrchain.net (XMR), mempool.space (BTC) and litecoinspace.org (LTC). Optional auto-stop when the coin being mined loses money; it never starts or switches mining by itself. |
+| Laptop guards | Won't start without enough free memory for XMRig (fast or light RandomX mode); pauses on battery and continues on mains; optional idle-only mining. Guard pauses resume automatically, but only inside a session you started. |
 | Records | SQLite: sessions, shares, hashrate, profitability snapshots, append-only audit log. |
 
 ## Quick start (Windows 10/11)
@@ -75,6 +77,7 @@ apps/windows/              Tauri 2 desktop app
 crates/
   mining-core/             Shared types: coins, algorithms, compute classes
   hashes/                  SHA-256 and Keccak-256, tested against published vectors
+  json-lite/               Forgiving JSON reader shared by the ASIC and market-data clients
   algorithm-registry/      Algorithm and coin registry with support status (also the coin manager)
   session-manager/         Session state machine and start checks
   profitability-engine/    Net-profit estimates, freshness, confidence, break-even
@@ -85,7 +88,8 @@ crates/
   mining-orchestrator/     Backend hash pinning (SHA-256), XMRig command line, process supervision
   performance-monitor/     Loopback-only stats client, resource limits, rolling averages
   security-manager/        Audit events, session tokens, log redaction
-  asic-manager/            cgminer API client, forgiving JSON reader, status parsing, local scan
+  asic-manager/            cgminer API client, status parsing, local scan
+  market-data/             Live prices and network data from free, keyless sources
 database/migrations/       SQLite schema
 tests/database/            Schema tests
 docs/                      Architecture, security, algorithms, deployment, command API
@@ -125,7 +129,7 @@ Details and known gaps are in [docs/security.md](docs/security.md).
 | 1 Foundation | Desktop shell, Rust workspace, SQLite, logging, session manager, dashboard | Done |
 | 2 Bitcoin | ASIC discovery (with consent), monitoring and pool switching; BTC/LTC/DOGE address validation | **Done (experimental)** |
 | 3 Multi-coin | GPU backends for KAWPOW, Etchash, Autolykos; per-coin verification | Planned |
-| 4 Hardware | NVML/ADLX telemetry, temperature and power limits enforced live | Planned |
-| 5 Smart Mining | Live market data, automatic switching inside a user-started session | Engine and policy done; data feeds planned |
+| 4 Hardware | CPU/laptop guards (memory, battery, idle); GPU telemetry with temperature and power limits | **CPU part done**; GPU part with Phase 3 |
+| 5 Smart Mining | Live market data; auto-stop when unprofitable; switching between coins | **Done** (switching waits for a second runnable coin) |
 | 6 Security & testing | Windows Job Object for workers, DPAPI for stored secrets, dependency audits | Partly done |
 | 7 Distribution | Signed installer, documentation, GitHub release | Planned |

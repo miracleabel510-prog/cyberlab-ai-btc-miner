@@ -9,16 +9,20 @@ use crate::db;
 use crate::settings::Settings;
 use crate::xmrig_api::{self, LiveStats};
 use algorithm_registry::SupportStatus;
-use hardware_manager::DetectionReport;
+use hardware_manager::{DetectionReport, SystemReadings};
+use market_data::MarketReport;
 use mining_core::{now_unix, BackendKind, CoinId, UnixSeconds};
 use mining_orchestrator::xmrig::XmrigConfig;
 use mining_orchestrator::{ManagedWorker, StopOutcome, WorkerSpec};
+use performance_monitor::guards;
 use performance_monitor::{LimitTracker, LimitVerdict, ResourceLimits, Sample};
+use profitability_engine::{estimate, CostInputs, FreshnessPolicy, HardwareProfile, HashrateSource};
 use pool_manager::{CooldownPolicy, PoolEndpoint, Transport, ValidationOptions};
 use rusqlite::Connection;
 use security_manager::{Actor, AuditAction, AuditEvent};
 use serde::{Deserialize, Serialize};
-use session_manager::{Session, SessionEvent, SessionState, StartChecks, StartRequest, StopReason};
+use session_manager::{PauseReason, Session, SessionEvent, SessionState, StartChecks, StartRequest, StopReason};
+use smart_mining::{decide, rank, Candidate, Decision, MiningContext, Preferences, StopCause, SwitchPolicy};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,6 +31,16 @@ const RECORD_EVERY_SECS: u64 = 30;
 /// A worker that dies sooner than this most likely could not reach or
 /// authenticate with its pool, so the pool is put on cooldown.
 const EARLY_EXIT: Duration = Duration::from_secs(90);
+/// Market data older than this is not used to stop a session.
+const MARKET_MAX_AGE_SECS: u64 = 30 * 60;
+
+/// What the resource guards want, for the caller to carry out.
+pub enum GuardAction {
+    None,
+    Paused(String),
+    /// Conditions allow a guard-paused session to continue.
+    ResumeWanted,
+}
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct StartInput {
@@ -136,6 +150,7 @@ impl Controller {
         conn: &Connection,
         settings: &Settings,
         hardware: &DetectionReport,
+        readings: &SystemReadings,
         input: StartInput,
     ) -> Result<StatusView, String> {
         let now = now_unix();
@@ -155,7 +170,7 @@ impl Controller {
             pool_id: input.pool_id,
             wallet_id: input.wallet_id,
         };
-        let launched = match self.launch(conn, settings, hardware, target) {
+        let launched = match self.launch(conn, settings, hardware, readings, target) {
             Ok(launched) => launched,
             Err(problem) => return self.reject(conn, problem),
         };
@@ -221,6 +236,7 @@ impl Controller {
         conn: &Connection,
         settings: &Settings,
         hardware: &DetectionReport,
+        readings: &SystemReadings,
         target: RunTarget,
     ) -> Result<Launched, String> {
         let now = now_unix();
@@ -321,6 +337,11 @@ impl Controller {
             );
         }
 
+        // Resources: free memory for the backend, and mains power if asked.
+        for problem in guards::start_blockers(readings, &settings.guard_settings()) {
+            checks.fail(problem);
+        }
+
         checks.into_result()?;
         let (Some(pool), Some(endpoint), Some(wallet), Some(backend)) = (pool, endpoint, wallet, backend) else {
             return Err("internal error: start checks incomplete".into());
@@ -340,6 +361,7 @@ impl Controller {
             api_port,
             api_token: api_token.clone(),
             donate_level: 1,
+            randomx_mode: settings.randomx_mode.as_str(),
         };
         let spec = WorkerSpec {
             program: exe.clone(),
@@ -403,7 +425,7 @@ impl Controller {
         }
     }
 
-    pub fn pause(&mut self, conn: &Connection) -> Result<StatusView, String> {
+    pub fn pause(&mut self, conn: &Connection, reason: PauseReason) -> Result<StatusView, String> {
         if !matches!(self.session.state(), SessionState::Mining { .. }) {
             return Err("only a running session can be paused".into());
         }
@@ -425,10 +447,15 @@ impl Controller {
             return Err(msg);
         }
 
-        let _ = self.session.apply(SessionEvent::Pause, now);
+        let actor = if reason.is_guard() { Actor::System } else { Actor::User };
+        let why = match &reason {
+            PauseReason::User => "by user".to_string(),
+            PauseReason::Guard(r) => format!("automatically: {r}"),
+        };
+        let _ = self.session.apply(SessionEvent::Pause(reason), now);
         let _ = db::set_session_worker(conn, session_id, None);
         self.paused = Some((session_id, target));
-        audit(conn, Actor::User, AuditAction::SessionPaused, format!("session #{session_id}; {outcome}"));
+        audit(conn, actor, AuditAction::SessionPaused, format!("session #{session_id} paused {why}; {outcome}"));
         Ok(self.status())
     }
 
@@ -438,6 +465,7 @@ impl Controller {
         conn: &Connection,
         settings: &Settings,
         hardware: &DetectionReport,
+        readings: &SystemReadings,
     ) -> Result<StatusView, String> {
         let Some((session_id, target)) = self.paused else {
             return Err("there is no paused session".into());
@@ -446,7 +474,7 @@ impl Controller {
         self.session
             .apply(SessionEvent::Resume, now)
             .map_err(|e| e.to_string())?;
-        match self.launch(conn, settings, hardware, target) {
+        match self.launch(conn, settings, hardware, readings, target) {
             Ok(launched) => {
                 let pid = launched.worker.pid();
                 let _ = db::set_session_worker(conn, session_id, Some(pid));
@@ -536,6 +564,104 @@ impl Controller {
             }
             Err(e) => {
                 self.notice = Some(format!("cannot check the miner process: {e}"));
+            }
+        }
+    }
+
+    /// Evaluate the resource guards. Pauses are carried out here; a wanted
+    /// resume is returned so the caller can supply the hardware report.
+    pub fn apply_guards(&mut self, conn: &Connection, settings: &Settings, readings: &SystemReadings) -> GuardAction {
+        let g = settings.guard_settings();
+        let state = self.session.state().clone();
+        match &state {
+            SessionState::Mining { .. } => match guards::pause_reason(readings, &g) {
+                Some(reason) => match self.pause(conn, PauseReason::Guard(reason.clone())) {
+                    Ok(_) => GuardAction::Paused(reason),
+                    Err(_) => GuardAction::None,
+                },
+                None => GuardAction::None,
+            },
+            SessionState::Paused { reason, .. } if reason.is_guard() && guards::may_resume(readings, &g) => {
+                GuardAction::ResumeWanted
+            }
+            _ => GuardAction::None,
+        }
+    }
+
+    /// With auto-stop on, stop the session when live data says the coin
+    /// being mined loses money (or breaks the electricity limit). Never
+    /// starts or switches anything.
+    pub fn apply_market(&mut self, conn: &Connection, settings: &Settings, report: &MarketReport) {
+        if !settings.auto_stop_unprofitable {
+            return;
+        }
+        let Some(coin) = self.current_coin() else { return };
+        let now = now_unix();
+        if now.saturating_sub(report.fetched_at) > MARKET_MAX_AGE_SECS || report.currency != settings.currency {
+            return;
+        }
+        let Some(snapshot) = report.snapshot(coin) else { return };
+        // Only act on a hashrate measured on this machine.
+        let Some(hashrate) = self.live.as_ref().and_then(|l| l.hashrate_15m.or(l.hashrate_60s)) else {
+            return;
+        };
+        let fee = db::get_pool(conn, self.run.as_ref().map_or(0, |r| r.target.pool_id))
+            .ok()
+            .flatten()
+            .map_or(1.0, |p| p.pool_fee_percent);
+        let hw = HardwareProfile {
+            hashrate,
+            power_watts: settings.cpu_power_watts,
+            hashrate_source: HashrateSource::Measured,
+        };
+        let costs = CostInputs {
+            electricity_price_per_kwh: settings.electricity_price_per_kwh,
+            pool_fee_fraction: fee / 100.0,
+            other_costs_per_day: 0.0,
+        };
+        let Ok(est) = estimate(snapshot, &hw, &costs, &FreshnessPolicy::default(), now) else { return };
+        let status = algorithm_registry::coin(coin).integration;
+        let prefs = Preferences {
+            enabled_coins: vec![coin],
+            allow_experimental: true,
+            max_electricity_cost_per_day: settings.max_electricity_cost_per_day,
+            stop_when_unprofitable: true,
+        };
+        let ranking = rank(
+            &[Candidate {
+                estimate: est,
+                status,
+                pool_cooldown_until: None,
+            }],
+            &prefs,
+            now,
+        );
+        let ctx = MiningContext {
+            current: Some(coin),
+            ..MiningContext::default()
+        };
+        if let Decision::Stop { cause } = decide(&ranking, &ctx, &SwitchPolicy::default(), &prefs, now) {
+            let (reason, text) = match cause {
+                StopCause::Unprofitable { best_net_per_day } => (
+                    StopReason::Unprofitable,
+                    format!(
+                        "Stopped automatically: {coin} was losing about {:.2} {} a day after electricity and fees (live data from {}).",
+                        best_net_per_day.abs(),
+                        settings.currency,
+                        snapshot.source
+                    ),
+                ),
+                StopCause::ElectricityLimit { cost_per_day, limit_per_day } => (
+                    StopReason::LimitExceeded(format!("electricity {cost_per_day:.2}/day over {limit_per_day:.2}")),
+                    format!(
+                        "Stopped automatically: electricity of {cost_per_day:.2} {} a day is over your {limit_per_day:.2} limit.",
+                        settings.currency
+                    ),
+                ),
+                StopCause::NoEligibleCoin => return,
+            };
+            if self.stop(conn, reason, Actor::System).is_ok() {
+                self.notice = Some(text);
             }
         }
     }

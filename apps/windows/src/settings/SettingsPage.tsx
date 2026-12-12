@@ -119,6 +119,45 @@ export function SettingsPage() {
               <span className="help">Smart Mining recommends stopping instead of the least-bad coin.</span>
             </span>
           </label>
+          <label className="check">
+            <input type="checkbox" checked={draft.auto_stop_unprofitable} onChange={(e) => set({ auto_stop_unprofitable: e.target.checked })} />
+            <span>
+              Stop automatically when mining loses money
+              <span className="help">
+                While a session runs, checks live prices every 15 minutes (CoinGecko, xmrchain.net, mempool.space) and stops if
+                the coin earns less than its electricity and fees. It never starts or switches mining by itself.
+              </span>
+            </span>
+          </label>
+        </Card>
+
+        <Card title="Laptop and resources" sub="Keeps mining from getting in the way of using the computer.">
+          <div className="form-row">
+            <Field label="Monero memory mode" help={draft.randomx_mode === "light" ? "Needs about 400 MB free, but mines much more slowly" : "Needs about 2.5 GB of free memory"}>
+              <select value={draft.randomx_mode} onChange={(e) => set({ randomx_mode: e.target.value as Settings["randomx_mode"] })}>
+                <option value="auto">Auto (fast when memory allows)</option>
+                <option value="fast">Fast</option>
+                <option value="light">Light, for computers with little memory</option>
+              </select>
+            </Field>
+            <Field label="Idle minutes before mining continues">
+              <NumberInput value={draft.idle_minutes} min={1} max={240} step={1} onChange={(v) => set({ idle_minutes: Math.round(v ?? 5) })} />
+            </Field>
+          </div>
+          <label className="check">
+            <input type="checkbox" checked={draft.pause_on_battery} onChange={(e) => set({ pause_on_battery: e.target.checked })} />
+            <span>
+              Pause on battery
+              <span className="help">Mining pauses when you unplug the laptop and continues when you plug it back in.</span>
+            </span>
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={draft.mine_only_when_idle} onChange={(e) => set({ mine_only_when_idle: e.target.checked })} />
+            <span>
+              Mine only while I'm away
+              <span className="help">Pauses as soon as you use the keyboard or mouse, and continues after the idle minutes above.</span>
+            </span>
+          </label>
         </Card>
 
         <Card title="Integrations">

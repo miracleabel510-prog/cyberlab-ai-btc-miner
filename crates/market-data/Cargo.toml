@@ -1,0 +1,17 @@
+[package]
+name = "market-data"
+description = "Live prices and network data from free, keyless public sources, for Smart Mining."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+serde = ["dep:serde", "mining-core/serde", "profitability-engine/serde"]
+
+[dependencies]
+mining-core.workspace = true
+algorithm-registry.workspace = true
+profitability-engine.workspace = true
+json-lite.workspace = true
+serde = { workspace = true, optional = true }

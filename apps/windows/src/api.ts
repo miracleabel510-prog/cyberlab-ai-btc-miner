@@ -30,11 +30,13 @@ export type StopReason =
   | { kind: "unprofitable" }
   | { kind: "limit_exceeded"; detail: string };
 
+export type PauseReason = { by: "user" } | { by: "guard"; detail: string };
+
 export type SessionState =
   | { state: "stopped" }
   | { state: "start_requested"; coin: CoinId }
   | { state: "mining"; coin: CoinId; since: number }
-  | { state: "paused"; coin: CoinId }
+  | { state: "paused"; coin: CoinId; reason: PauseReason }
   | { state: "switching"; from: CoinId; to: CoinId }
   | { state: "stopping"; reason: StopReason }
   | { state: "failed"; reason: string };
@@ -89,6 +91,43 @@ export interface Settings {
   stop_when_unprofitable: boolean;
   max_temperature_c: number | null;
   xmrig_path: string | null;
+  randomx_mode: "auto" | "fast" | "light";
+  pause_on_battery: boolean;
+  mine_only_when_idle: boolean;
+  idle_minutes: number;
+  auto_stop_unprofitable: boolean;
+}
+
+export interface SystemReadings {
+  total_memory_mb: number | null;
+  available_memory_mb: number | null;
+  on_ac_power: boolean | null;
+  battery_percent: number | null;
+  idle_secs: number | null;
+}
+
+export interface SystemView {
+  readings: SystemReadings;
+  required_free_mb: number;
+  randomx_mode: "auto" | "fast" | "light";
+  blockers: string[];
+}
+
+export interface MarketSnapshot {
+  coin: CoinId;
+  network_hashrate: number;
+  block_reward: number;
+  block_time_secs: number;
+  price: number;
+  fetched_at: number;
+  source: string;
+}
+
+export interface MarketReport {
+  currency: string;
+  fetched_at: number;
+  snapshots: MarketSnapshot[];
+  errors: { coin: CoinId; message: string }[];
 }
 
 export interface Overview {
@@ -338,6 +377,8 @@ export const api = {
   sessions: (limit: number) => call<SessionRecord[]>("list_sessions", { limit }),
   audit: (limit: number) => call<AuditRow[]>("list_audit", { limit }),
   estimate: (inputs: CalcInput[]) => call<CalcResult>("estimate_profitability", { inputs }),
+  system: () => call<SystemView>("get_system"),
+  fetchMarket: (force: boolean) => call<MarketReport>("fetch_market_data", { force }),
   asics: () => call<AsicRecord[]>("list_asics"),
   addAsic: (input: AsicInput) => call<AsicRecord[]>("add_asic", { input }),
   removeAsic: (id: number) => call<AsicRecord[]>("remove_asic", { id }),
