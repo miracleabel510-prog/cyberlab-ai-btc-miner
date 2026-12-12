@@ -1,0 +1,195 @@
+name: Release
+
+# Builds the Windows installers from a version tag (v1.2.3) and creates a
+# DRAFT GitHub release with the installers, SHA256SUMS.txt and an SPDX
+# software bill of materials. Nothing is published until a maintainer
+# reviews the draft and presses Publish.
+#
+# Code signing is optional and automatic: add the repository secrets
+#   WINDOWS_CERTIFICATE           base64 of a code-signing .pfx
+#   WINDOWS_CERTIFICATE_PASSWORD  its password
+# and the installers and the app are signed with it (SHA-256, timestamped).
+# Without them the build is unsigned and the release notes say so.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build installers (Windows)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      signed: ${{ steps.sign.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check the tag matches the app version
+        id: version
+        run: |
+          v=$(node -p "require('./apps/windows/src-tauri/tauri.conf.json').version")
+          p=$(node -p "require('./apps/windows/package.json').version")
+          c=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          if [ "$v" != "$p" ] || [ "$v" != "$c" ]; then
+            echo "::error::versions differ: tauri.conf.json $v, package.json $p, Cargo.toml $c"; exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "v$v" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the app version $v"; exit 1
+          fi
+          grep -q "^## \[$v\]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no section for $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Install UI dependencies
+        working-directory: apps/windows
+        run: npm install
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Prepare code signing (only if the secrets exist)
+        id: sign
+        shell: pwsh
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if (-not $env:CERT_B64) {
+            "signed=false" >> $env:GITHUB_OUTPUT
+            '{}' | Set-Content -Path signing.json
+            Write-Host "::warning::No signing certificate configured; the installers will be unsigned."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
+          $password = ConvertTo-SecureString -String $env:CERT_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password
+          Remove-Item $pfx
+          $config = @{ bundle = @{ windows = @{
+            certificateThumbprint = $cert.Thumbprint
+            digestAlgorithm = "sha256"
+            timestampUrl = "http://timestamp.digicert.com"
+          } } } | ConvertTo-Json -Depth 5
+          $config | Set-Content -Path signing.json
+          "signed=true" >> $env:GITHUB_OUTPUT
+
+      - name: Build installers
+        working-directory: apps/windows
+        run: npm run tauri build -- --config ../../signing.json
+
+      - name: Check signatures
+        if: steps.sign.outputs.signed == 'true'
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem target/release/bundle/nsis/*.exe, target/release/bundle/msi/*.msi
+          foreach ($f in $files) {
+            $s = Get-AuthenticodeSignature $f.FullName
+            if ($s.Status -ne "Valid") { Write-Host "::error::$($f.Name) signature is $($s.Status)"; exit 1 }
+            Write-Host "$($f.Name): signed by $($s.SignerCertificate.Subject)"
+          }
+
+      - name: Collect installers and checksums
+        run: |
+          mkdir -p release
+          cp target/release/bundle/nsis/*.exe target/release/bundle/msi/*.msi release/
+          cd release && sha256sum * > ../installers.sha256 && cat ../installers.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers
+          path: |
+            release/*
+            installers.sha256
+
+  sbom:
+    name: Software bill of materials
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Resolve lock files
+        run: |
+          [ -f Cargo.lock ] || cargo generate-lockfile
+          cd apps/windows && npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: |
+            sbom.spdx.json
+            Cargo.lock
+            apps/windows/package-lock.json
+
+  draft-release:
+    name: Draft GitHub release
+    needs: [build, sbom]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Assemble assets
+        run: |
+          mkdir -p assets
+          cp artifacts/installers/release/* assets/
+          cp artifacts/sbom/sbom.spdx.json assets/cyberlab-ai-btc-miner-${{ needs.build.outputs.version }}.spdx.json
+          cp artifacts/sbom/Cargo.lock assets/Cargo.lock
+          cp artifacts/sbom/apps/windows/package-lock.json assets/package-lock.json
+          cd assets && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Write release notes
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          SIGNED: ${{ needs.build.outputs.signed }}
+        run: |
+          awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {on=1; next} /^## \[/ {on=0} on' CHANGELOG.md > notes.md
+          {
+            echo
+            echo "## Verify your download"
+            echo
+            echo "Compare the SHA-256 of the installer you downloaded with \`SHA256SUMS.txt\`:"
+            echo
+            echo '```powershell'
+            echo 'Get-FileHash .\CyberLab*.exe -Algorithm SHA256'
+            echo '```'
+            echo
+            if [ "$SIGNED" = "true" ]; then
+              echo "The installers are code-signed. Windows shows the publisher when you run them."
+            else
+              echo "**These installers are not code-signed.** Windows SmartScreen will warn that the publisher is unknown. Check the SHA-256 before running them."
+            fi
+            echo
+            echo "The app never downloads mining programs. Get XMRig, T-Rex or TeamRedMiner from their official releases, check their hashes, and trust them in Settings."
+          } >> notes.md
+          cat notes.md
+      - name: Create the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" assets/* \
+            --draft --verify-tag \
+            --title "CyberLab AI BTC Miner $VERSION" \
+            --notes-file notes.md

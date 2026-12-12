@@ -13,6 +13,10 @@
 //! * a maximum daily electricity cost stops mining outright;
 //! * optionally, stop when even the best coin loses money.
 
+pub mod plan;
+
+pub use plan::{plan, CoinSetup, Plan, PlanInputs};
+
 use algorithm_registry::SupportStatus;
 use mining_core::{CoinId, UnixSeconds};
 use profitability_engine::{Freshness, MarketSnapshot, ProfitEstimate};

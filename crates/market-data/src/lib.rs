@@ -4,12 +4,22 @@
 //! * prices: CoinGecko `/simple/price` (keyless tier, rate-limited per IP);
 //! * Monero network: xmrchain.net explorer JSON API (`/api/networkinfo`);
 //! * Bitcoin and Litecoin network: mempool.space and litecoinspace.org
-//!   (`/api/v1/mining/hashrate/3d`, `/api/blocks/tip/height`).
+//!   (`/api/v1/mining/hashrate/3d`, `/api/blocks/tip/height`);
+//! * Ravencoin: its Blockbook explorer status page (difficulty, height);
+//! * Ethereum Classic: its Blockscout explorer (latest block difficulty,
+//!   average block time);
+//! * Ergo: the Ergo Platform explorer API (latest block difficulty and
+//!   miner reward).
 //!
 //! Block rewards come from each chain's published emission schedule
-//! (Monero tail emission, Bitcoin and Litecoin halvings) and leave out
-//! transaction fees, so estimates err low. Coins without a free source
-//! are reported as such; the user can still type figures in.
+//! (Monero tail emission, Bitcoin, Litecoin and Ravencoin halvings, the
+//! ETC ECIP-1017 era reductions) and leave out transaction fees, so
+//! estimates err low. Ergo's reward is read from its newest block, which
+//! already reflects the EIP-27 re-emission rules. Dogecoin and Zcash have
+//! no free source here; the user can still type figures in.
+//!
+//! A CI job (`live-data` in `.github/workflows/ci.yml`) runs these parsers
+//! against the real services, so a changed reply format shows up there.
 //!
 //! HTTP is behind the [`Fetcher`] trait: the app supplies a real client,
 //! tests supply canned replies.
@@ -58,7 +68,19 @@ pub fn price_url(coins: &[CoinId], currency: &str) -> String {
 pub enum NetworkSource {
     XmrChain,
     Mempool { base: &'static str, name: &'static str },
+    /// Ravencoin's Blockbook explorer.
+    Blockbook,
+    /// Ethereum Classic's Blockscout explorer.
+    Blockscout,
+    /// The Ergo Platform explorer API.
+    ErgoExplorer,
 }
+
+pub const RAVENCOIN_BLOCKBOOK: &str = "https://blockbook.ravencoin.org/api";
+pub const ETC_BLOCKSCOUT_BLOCKS: &str = "https://etc.blockscout.com/api/v2/blocks?type=block";
+pub const ETC_BLOCKSCOUT_STATS: &str = "https://etc.blockscout.com/api/v2/stats";
+pub const ERGO_EXPLORER_BLOCKS: &str =
+    "https://api.ergoplatform.com/api/v1/blocks?offset=0&limit=1&sortBy=height&sortDirection=desc";
 
 impl NetworkSource {
     pub fn for_coin(coin: CoinId) -> Option<NetworkSource> {
@@ -72,7 +94,10 @@ impl NetworkSource {
                 base: "https://litecoinspace.org",
                 name: "litecoinspace.org",
             }),
-            _ => None,
+            CoinId::Rvn => Some(NetworkSource::Blockbook),
+            CoinId::Etc => Some(NetworkSource::Blockscout),
+            CoinId::Erg => Some(NetworkSource::ErgoExplorer),
+            CoinId::Doge | CoinId::Zec => None,
         }
     }
 
@@ -80,6 +105,9 @@ impl NetworkSource {
         match self {
             NetworkSource::XmrChain => "xmrchain.net",
             NetworkSource::Mempool { name, .. } => name,
+            NetworkSource::Blockbook => "blockbook.ravencoin.org",
+            NetworkSource::Blockscout => "etc.blockscout.com",
+            NetworkSource::ErgoExplorer => "api.ergoplatform.com",
         }
     }
 }
@@ -123,6 +151,43 @@ pub fn fetch_network(f: &dyn Fetcher, coin: CoinId) -> Result<NetworkStats, Stri
             };
             Ok(NetworkStats {
                 network_hashrate: hashrate,
+                block_reward: reward,
+                block_time_secs: block_time,
+                height: Some(height),
+                source: source.name(),
+            })
+        }
+        NetworkSource::Blockbook => {
+            // KAWPOW uses Bitcoin-style difficulty.
+            let (difficulty, height) = parse::blockbook_status(&f.get(RAVENCOIN_BLOCKBOOK)?)?;
+            Ok(NetworkStats {
+                network_hashrate: parse::hashrate_from_difficulty(difficulty, block_time),
+                block_reward: subsidy::ravencoin(height),
+                block_time_secs: block_time,
+                height: Some(height),
+                source: source.name(),
+            })
+        }
+        NetworkSource::Blockscout => {
+            // Etchash difficulty is the expected number of hashes per block.
+            let (difficulty, height) = parse::blockscout_latest_block(&f.get(ETC_BLOCKSCOUT_BLOCKS)?)?;
+            let block_time = f
+                .get(ETC_BLOCKSCOUT_STATS)
+                .and_then(|body| parse::blockscout_average_block_time(&body))
+                .unwrap_or(block_time);
+            Ok(NetworkStats {
+                network_hashrate: difficulty / block_time,
+                block_reward: subsidy::ethereum_classic(height),
+                block_time_secs: block_time,
+                height: Some(height),
+                source: source.name(),
+            })
+        }
+        NetworkSource::ErgoExplorer => {
+            // Autolykos difficulty is also the expected hashes per block.
+            let (difficulty, height, reward) = parse::ergo_latest_block(&f.get(ERGO_EXPLORER_BLOCKS)?)?;
+            Ok(NetworkStats {
+                network_hashrate: difficulty / block_time,
                 block_reward: reward,
                 block_time_secs: block_time,
                 height: Some(height),
@@ -214,8 +279,8 @@ mod tests {
     fn replies() -> HashMap<String, String> {
         let mut m = HashMap::new();
         m.insert(
-            price_url(&[CoinId::Xmr, CoinId::Btc, CoinId::Ltc, CoinId::Rvn], "NGN"),
-            r#"{"monero":{"ngn":512345.5},"bitcoin":{"ngn":150000000},"litecoin":{"ngn":130000},"ravencoin":{"ngn":30}}"#.into(),
+            price_url(&[CoinId::Xmr, CoinId::Btc, CoinId::Ltc, CoinId::Doge], "NGN"),
+            r#"{"monero":{"ngn":512345.5},"bitcoin":{"ngn":150000000},"litecoin":{"ngn":130000},"dogecoin":{"ngn":300}}"#.into(),
         );
         m.insert(
             "https://xmrchain.net/api/networkinfo".into(),
@@ -237,7 +302,7 @@ mod tests {
     #[test]
     fn builds_snapshots_from_live_sources() {
         let f = fake(replies());
-        let r = fetch_market(&f, &[CoinId::Xmr, CoinId::Btc, CoinId::Ltc, CoinId::Rvn], "ngn", 1000);
+        let r = fetch_market(&f, &[CoinId::Xmr, CoinId::Btc, CoinId::Ltc, CoinId::Doge], "ngn", 1000);
         assert_eq!(r.currency, "NGN");
 
         let xmr = r.snapshot(CoinId::Xmr).unwrap();
@@ -259,8 +324,57 @@ mod tests {
 
         // Ravencoin has a price but no free network source.
         assert_eq!(r.errors.len(), 1);
-        assert_eq!(r.errors[0].coin, CoinId::Rvn);
+        assert_eq!(r.errors[0].coin, CoinId::Doge);
         assert!(r.errors[0].message.contains("by hand"));
+    }
+
+    #[test]
+    fn gpu_coins_from_their_explorers() {
+        let mut m = HashMap::new();
+        m.insert(
+            price_url(&[CoinId::Rvn, CoinId::Etc, CoinId::Erg], "USD"),
+            r#"{"ravencoin":{"usd":0.0039},"ethereum-classic":{"usd":14.2},"ergo":{"usd":0.5}}"#.to_string(),
+        );
+        m.insert(
+            RAVENCOIN_BLOCKBOOK.to_string(),
+            r#"{"blockbook":{"bestHeight":4448019},"backend":{"blocks":4448019,"difficulty":"47124"}}"#.to_string(),
+        );
+        m.insert(
+            ETC_BLOCKSCOUT_BLOCKS.to_string(),
+            r#"{"items":[{"height":25210301,"difficulty":"2010000000000000"}]}"#.to_string(),
+        );
+        m.insert(ETC_BLOCKSCOUT_STATS.to_string(), r#"{"average_block_time":13000}"#.to_string());
+        m.insert(
+            ERGO_EXPLORER_BLOCKS.to_string(),
+            r#"{"items":[{"height":1650000,"difficulty":381780000000000,"minerReward":9000000000}]}"#.to_string(),
+        );
+        let r = fetch_market(&fake(m), &[CoinId::Rvn, CoinId::Etc, CoinId::Erg], "USD", 7);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+
+        let rvn = r.snapshot(CoinId::Rvn).unwrap();
+        assert!((rvn.network_hashrate - 47124.0 * 4294967296.0 / 60.0).abs() < 1.0);
+        assert_eq!(rvn.block_reward, 1250.0);
+
+        let etc = r.snapshot(CoinId::Etc).unwrap();
+        assert!((etc.network_hashrate - 2.01e15 / 13.0).abs() < 1.0);
+        assert_eq!(etc.block_time_secs, 13.0);
+        assert!((etc.block_reward - 1.6384).abs() < 1e-9);
+
+        let erg = r.snapshot(CoinId::Erg).unwrap();
+        assert!((erg.network_hashrate - 3.1815e12).abs() < 1e9);
+        assert_eq!(erg.block_reward, 9.0);
+        assert!(erg.source.contains("api.ergoplatform.com"));
+    }
+
+    #[test]
+    fn etc_falls_back_to_the_target_block_time() {
+        let mut m = HashMap::new();
+        m.insert(price_url(&[CoinId::Etc], "USD"), r#"{"ethereum-classic":{"usd":14.2}}"#.to_string());
+        m.insert(ETC_BLOCKSCOUT_BLOCKS.to_string(), r#"{"items":[{"height":21000000,"difficulty":"1300000000000000"}]}"#.to_string());
+        let r = fetch_market(&fake(m), &[CoinId::Etc], "USD", 7);
+        let etc = r.snapshot(CoinId::Etc).unwrap();
+        assert_eq!(etc.block_time_secs, 13.0);
+        assert!((etc.block_reward - 2.048).abs() < 1e-9);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Shared application state.
 //!
 //! Lock order, always: controller → db → hardware → asic_sampled.
-//! `market` is only ever locked on its own, briefly.
+//! `market` and `update` are only ever locked on their own, briefly.
 
 use crate::controller::{Controller, GuardAction};
 use crate::logging::Logger;
@@ -22,6 +22,8 @@ pub struct AppState {
     pub asic_sampled: Mutex<HashMap<i64, u64>>,
     /// Latest live market data, and when a fetch was last attempted.
     pub market: Mutex<(Option<MarketReport>, UnixSeconds)>,
+    /// Result of the last update check, if any.
+    pub update: Mutex<Option<crate::updates::UpdateInfo>>,
     pub log: Logger,
     shut_down: AtomicBool,
 }
@@ -39,6 +41,7 @@ impl AppState {
             hardware: Mutex::new(None),
             asic_sampled: Mutex::new(HashMap::new()),
             market: Mutex::new((None, 0)),
+            update: Mutex::new(None),
             log,
             shut_down: AtomicBool::new(false),
         }
@@ -88,7 +91,8 @@ impl AppState {
     }
 
     /// Background work every few seconds: watch the miner, record stats,
-    /// apply resource guards and, if enabled, the unprofitable auto-stop.
+    /// apply resource and thermal guards, the unprofitable auto-stop if
+    /// enabled, and Smart Mining's re-evaluation for a Smart session.
     pub fn tick(&self) {
         if self.is_shut_down() {
             return;
@@ -101,7 +105,11 @@ impl AppState {
             let s = crate::db::load_settings(&conn).unwrap_or_default();
             (s.auto_stop_unprofitable, s.currency)
         };
-        if auto_stop && lock(&self.controller).current_coin().is_some() {
+        let watching = {
+            let c = lock(&self.controller);
+            c.current_coin().is_some() && (auto_stop || c.is_smart())
+        };
+        if watching {
             let (stale, last_try) = {
                 let m = lock(&self.market);
                 let age = m.0.as_ref().map_or(u64::MAX, |r| now_unix().saturating_sub(r.fetched_at));
@@ -137,7 +145,10 @@ impl AppState {
             GuardAction::None => {}
         }
         if let Some(report) = market {
-            controller.apply_market(&conn, &settings, &report);
+            if controller.current_coin().is_some() {
+                let hardware = self.hardware_report();
+                controller.apply_market(&conn, &settings, &report, &hardware, &readings);
+            }
         }
     }
 

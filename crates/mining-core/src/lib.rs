@@ -177,23 +177,89 @@ impl fmt::Display for ComputeClass {
 }
 
 /// External, independently maintained mining programs the orchestrator
-/// knows how to drive. Algorithms are never reimplemented in this repo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// knows how to drive. Algorithms are never reimplemented in this repo, and
+/// no backend is ever downloaded by the app: the user installs it, and the
+/// app runs it only after the user has trusted its SHA-256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
     serde(rename_all = "lowercase")
 )]
 pub enum BackendKind {
-    /// XMRig (GPL-3.0). Run as a separate process, never linked.
+    /// XMRig (GPL-3.0), CPU. Run as a separate process, never linked.
     Xmrig,
+    /// T-Rex (closed source), NVIDIA GPUs.
+    Trex,
+    /// TeamRedMiner (closed source), AMD GPUs.
+    Teamredminer,
 }
 
 impl BackendKind {
+    pub const ALL: [BackendKind; 3] = [BackendKind::Xmrig, BackendKind::Trex, BackendKind::Teamredminer];
+
+    /// Stable identifier, used in the database and settings.
+    pub fn id(self) -> &'static str {
+        match self {
+            BackendKind::Xmrig => "xmrig",
+            BackendKind::Trex => "trex",
+            BackendKind::Teamredminer => "teamredminer",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<BackendKind> {
+        BackendKind::ALL.into_iter().find(|b| b.id() == id)
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             BackendKind::Xmrig => "XMRig",
+            BackendKind::Trex => "T-Rex",
+            BackendKind::Teamredminer => "TeamRedMiner",
         }
+    }
+
+    /// Usual file name of the Windows executable, shown as a hint.
+    pub fn executable_hint(self) -> &'static str {
+        match self {
+            BackendKind::Xmrig => "xmrig.exe",
+            BackendKind::Trex => "t-rex.exe",
+            BackendKind::Teamredminer => "teamredminer.exe",
+        }
+    }
+
+    pub fn compute(self) -> ComputeClass {
+        match self {
+            BackendKind::Xmrig => ComputeClass::Cpu,
+            BackendKind::Trex | BackendKind::Teamredminer => ComputeClass::Gpu,
+        }
+    }
+
+    /// GPU vendor this backend drives, if it is a GPU backend.
+    pub fn gpu_vendor(self) -> Option<&'static str> {
+        match self {
+            BackendKind::Xmrig => None,
+            BackendKind::Trex => Some("NVIDIA"),
+            BackendKind::Teamredminer => Some("AMD"),
+        }
+    }
+
+    /// The developer fee the backend keeps, in percent of mining time, as
+    /// published by its authors. Shown to the user and used in estimates.
+    pub fn dev_fee_percent(self, algorithm: Algorithm) -> f64 {
+        match (self, algorithm) {
+            (BackendKind::Xmrig, _) => 1.0,
+            (BackendKind::Trex, Algorithm::Autolykos2) => 2.0,
+            (BackendKind::Trex, _) => 1.0,
+            (BackendKind::Teamredminer, Algorithm::Etchash) => 1.0,
+            (BackendKind::Teamredminer, _) => 2.0,
+        }
+    }
+}
+
+impl fmt::Display for BackendKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.display_name())
     }
 }
 

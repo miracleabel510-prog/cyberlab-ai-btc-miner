@@ -1,24 +1,30 @@
 import { useEffect, useState } from "react";
-import { api, type BackendInspection, type Settings } from "../api";
+import { api, type Settings, type UpdateInfo } from "../api";
 import { useAppData } from "../AppData";
 import { Banner, Card, Field, NumberInput, PageHead, Pill, errorText } from "../components/ui";
 import { formatMoney } from "../format";
+import { BackendCard } from "./BackendCard";
 
 export function SettingsPage() {
   const { settings, setSettings, overview } = useAppData();
   const [draft, setDraft] = useState<Settings | null>(settings);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [path, setPath] = useState(settings?.xmrig_path ?? "");
-  const [inspection, setInspection] = useState<BackendInspection | null>(null);
   const [busy, setBusy] = useState(false);
+  const [update, setUpdate] = useState<UpdateInfo | null>(overview?.update ?? null);
 
   useEffect(() => {
-    if (settings && !draft) {
-      setDraft(settings);
-      setPath(settings.xmrig_path ?? "");
-    }
+    if (settings && !draft) setDraft(settings);
   }, [settings, draft]);
+
+  const devices = overview?.hardware?.devices ?? [];
+  const hasGpu = (vendor: string) => devices.some((d) => d.compute === "gpu" && d.usable_for_mining && d.vendor === vendor);
+  const detected = overview?.hardware != null;
+  // Backend paths are saved by the trust flow; keep the draft in step.
+  const onBackendSettings = (s: Settings) => {
+    setSettings(s);
+    setDraft({ ...draft!, xmrig_path: s.xmrig_path, trex_path: s.trex_path, teamredminer_path: s.teamredminer_path });
+  };
 
   if (!draft) return <PageHead title="Settings" intro="Loading…" />;
   const set = (patch: Partial<Settings>) => {
@@ -94,10 +100,26 @@ export function SettingsPage() {
                 ))}
               </select>
             </Field>
-            <Field label="Temperature limit (°C)" help="Applied to GPU readings once GPU backends land">
+          </div>
+        </Card>
+
+        <Card title="Graphics cards" sub="Used for Ravencoin, Ethereum Classic and Ergo. The session stops if a limit is crossed three readings in a row.">
+          <div className="form-row">
+            <Field label="GPU mining power (W)" help="All cards together, measured at the wall if you can">
+              <NumberInput value={draft.gpu_power_watts} min={0} max={5000} onChange={(v) => set({ gpu_power_watts: v ?? 0 })} />
+            </Field>
+            <Field label="Temperature limit (°C)" help="Hottest card. Also passed to the miner, which rests a card that reaches it until it is 15 °C cooler">
               <NumberInput value={draft.max_temperature_c} allowEmpty min={40} max={110} placeholder="No limit" onChange={(v) => set({ max_temperature_c: v })} />
             </Field>
+            <Field label="Power limit (W)" help="All cards together; leave empty for no limit">
+              <NumberInput value={draft.max_gpu_power_watts} allowEmpty min={1} max={5000} placeholder="No limit" onChange={(v) => set({ max_gpu_power_watts: v })} />
+            </Field>
           </div>
+          {detected && !hasGpu("NVIDIA") && !hasGpu("AMD") && (
+            <p className="faint">
+              No NVIDIA or AMD graphics card with 4 GB or more was found on this computer, so GPU coins can't be mined here.
+            </p>
+          )}
         </Card>
 
         <Card title="Smart Mining rules" sub="Stops the miner hopping between coins over small price moves.">
@@ -124,8 +146,8 @@ export function SettingsPage() {
             <span>
               Stop automatically when mining loses money
               <span className="help">
-                While a session runs, checks live prices every 15 minutes (CoinGecko, xmrchain.net, mempool.space) and stops if
-                the coin earns less than its electricity and fees. It never starts or switches mining by itself.
+                For sessions you start by hand: checks live data every 15 minutes and stops if the coin earns less than its
+                electricity and fees. It never starts or switches mining by itself. Smart sessions always follow the rule above.
               </span>
             </span>
           </label>
@@ -166,68 +188,60 @@ export function SettingsPage() {
             <span>
               Allow experimental integrations
               <span className="help">
-                Needed for XMR in Phase 1. Experimental means built but not yet verified end to end on reference hardware.
+                Needed for every coin at the moment. Experimental means built but not yet verified end to end on reference
+                hardware.
               </span>
             </span>
           </label>
           {overview && <p className="faint">Log file: <span className="mono">{overview.log_path}</span></p>}
         </Card>
-      </div>
 
-      <Card
-        title="XMRig executable"
-        sub="The app never downloads programs. Get XMRig yourself from its official GitHub releases (github.com/xmrig/xmrig), check the published SHA-256, then trust it here."
-      >
-        <div className="form-row end" style={{ gridTemplateColumns: "1fr auto" }}>
-          <Field label="Full path to xmrig.exe">
-            <input className="mono" value={path} placeholder="C:\Tools\xmrig\xmrig.exe" onChange={(e) => { setPath(e.target.value); setInspection(null); }} />
-          </Field>
-          <button className="btn" disabled={busy || !path.trim()} onClick={() => void run(async () => setInspection(await api.inspectBackend(path)))}>
-            Inspect
-          </button>
-        </div>
-        <p className="faint">
-          Antivirus products usually flag miners as potentially unwanted software and may quarantine XMRig. Allow it only
-          for a copy you downloaded yourself and verified.
-        </p>
-        {settings?.xmrig_path && !inspection && (
-          <p className="muted">Trusted now: <span className="mono">{settings.xmrig_path}</span></p>
-        )}
-        {inspection && (
-          <div className="list-item" style={{ alignItems: "flex-start" }}>
-            <div style={{ display: "grid", gap: 6 }}>
-              <div className="title">
-                {inspection.file_name} <span className="muted">· {(inspection.size_bytes / 1_048_576).toFixed(1)} MB</span>{" "}
-                {inspection.trusted ? <Pill tone="good">trusted</Pill> : <Pill tone="warn">not trusted yet</Pill>}
-              </div>
-              <div>
-                <span className="faint">SHA-256 </span>
-                <span className="hash">{inspection.sha256}</span>
-              </div>
-              {!inspection.looks_like_xmrig && (
-                <span className="tone-warn">This file is not named like XMRig. Make sure it is the program you expect.</span>
-              )}
-              <span className="faint">Compare this hash with the one published for your download before trusting it.</span>
-            </div>
-            {!inspection.trusted && (
-              <button
-                className="btn primary"
-                disabled={busy}
-                onClick={() =>
-                  void run(async () => {
-                    const s = await api.trustBackend(inspection.path, inspection.sha256);
-                    setSettings(s);
-                    setDraft({ ...draft, xmrig_path: s.xmrig_path });
-                    setInspection({ ...inspection, trusted: true });
-                  })
-                }
-              >
-                Trust this file
-              </button>
+        <Card
+          title="Updates"
+          sub="The app only tells you about a new version. It never downloads or installs anything by itself."
+          actions={overview && <span className="faint">This is version {overview.app_version}</span>}
+        >
+          <label className="check">
+            <input type="checkbox" checked={draft.check_updates_on_start} onChange={(e) => set({ check_updates_on_start: e.target.checked })} />
+            <span>
+              Check for a new version when the app opens
+              <span className="help">Asks GitHub for the newest published release. Off by default.</span>
+            </span>
+          </label>
+          <div className="actions">
+            <button className="btn" disabled={busy} onClick={() => void run(async () => setUpdate(await api.checkForUpdates()))}>
+              Check now
+            </button>
+            {update?.error && <span className="muted">{update.error}</span>}
+            {update && !update.error && !update.newer && <Pill tone="good">Up to date ({update.latest})</Pill>}
+            {update?.newer && update.url && (
+              <>
+                <Pill tone="warn">{update.latest} is available</Pill>
+                <button className="btn primary" onClick={() => void run(() => api.openReleasePage(update.url!).then(() => undefined))}>
+                  Open release page
+                </button>
+              </>
             )}
           </div>
-        )}
-      </Card>
+          {update?.newer && (
+            <p className="faint">
+              Download the installer from the release page, compare its SHA-256 with SHA256SUMS.txt on the same page, then
+              run it. Your settings and history are kept.
+            </p>
+          )}
+        </Card>
+      </div>
+
+      <h2 className="section-title">Mining programs</h2>
+      <p className="muted">
+        The app never downloads programs. Antivirus products usually flag miners as potentially unwanted software and may
+        quarantine them; allow one only for a copy you downloaded yourself and verified.
+      </p>
+      <div className="grid grid-2">
+        <BackendCard backend="xmrig" settings={settings ?? draft} onSettings={onBackendSettings} />
+        <BackendCard backend="trex" settings={settings ?? draft} onSettings={onBackendSettings} usable={detected ? hasGpu("NVIDIA") : undefined} />
+        <BackendCard backend="teamredminer" settings={settings ?? draft} onSettings={onBackendSettings} usable={detected ? hasGpu("AMD") : undefined} />
+      </div>
     </>
   );
 }

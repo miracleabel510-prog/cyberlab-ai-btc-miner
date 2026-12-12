@@ -3,13 +3,13 @@
 //! Commands that may block (process control, hashing, hardware queries)
 //! are `async` so they run off the UI thread.
 
-use crate::controller::{StartInput, StatusView};
+use crate::controller::{SmartStartInput, StartInput, StatusView};
 use crate::db::{self, AuditRow, PoolRecord, SessionRecord, WalletRecord};
 use crate::settings::Settings;
 use crate::state::{lock, AppState};
 use algorithm_registry::{CoinProfile, SupportStatus};
 use hardware_manager::DetectionReport;
-use mining_core::{now_unix, CoinId};
+use mining_core::{now_unix, BackendKind, CoinId};
 use pool_manager::{PoolEndpoint, ValidationOptions};
 use profitability_engine::{
     break_even_hashrate, estimate, CostInputs, FreshnessPolicy, HardwareProfile, HashrateSource, MarketSnapshot,
@@ -42,6 +42,7 @@ pub struct Overview {
     hardware: Option<DetectionReport>,
     status: StatusView,
     log_path: String,
+    update: Option<crate::updates::UpdateInfo>,
 }
 
 #[tauri::command]
@@ -56,6 +57,7 @@ pub fn get_overview(state: State<'_, AppState>) -> CmdResult<Overview> {
         hardware,
         status: controller.status(),
         log_path: state.log.path().display().to_string(),
+        update: lock(&state.update).clone(),
     })
 }
 
@@ -70,18 +72,25 @@ pub struct CoinView {
     status_here: SupportStatus,
     status_label: &'static str,
     runnable: bool,
+    /// The backend that would mine it on this computer.
+    backend_here: Option<BackendKind>,
+    dev_fee_percent: Option<f64>,
 }
 
 #[tauri::command]
 pub async fn list_coins(state: State<'_, AppState>) -> CmdResult<Vec<CoinView>> {
     let settings = db::load_settings(&lock(&state.db)).map_err(err)?;
-    let classes = state.hardware_report().compute_classes();
+    let hardware = state.hardware_report();
+    let classes = hardware.compute_classes();
     Ok(algorithm_registry::coins()
         .iter()
         .map(|p| {
             let status = p.best_support_on(&classes);
             let algo = algorithm_registry::algorithm(p.algorithm);
+            let backend_here = crate::controller::preferred_backend(&hardware, p.coin);
             CoinView {
+                backend_here,
+                dev_fee_percent: backend_here.map(|b| b.dev_fee_percent(p.algorithm)),
                 profile: *p,
                 algorithm_name: algo.name,
                 hashrate_unit: algo.hashrate_unit,
@@ -125,9 +134,11 @@ pub fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdResul
     settings.validate()?;
     let conn = lock(&state.db);
     let current = db::load_settings(&conn).map_err(err)?;
-    // The backend path changes only through the inspect-and-trust flow.
+    // Backend paths change only through the inspect-and-trust flow.
     let settings = Settings {
         xmrig_path: current.xmrig_path.clone(),
+        trex_path: current.trex_path.clone(),
+        teamredminer_path: current.teamredminer_path.clone(),
         ..settings
     };
     db::save_settings(&conn, &settings, now_unix()).map_err(err)?;
@@ -135,8 +146,12 @@ pub fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdResul
         &conn,
         AuditAction::SettingsChanged,
         format!(
-            "electricity {} {}/kWh, CPU {}%, experimental {}",
-            settings.electricity_price_per_kwh, settings.currency, settings.cpu_threads_percent, settings.allow_experimental
+            "electricity {} {}/kWh, CPU {}%, GPU {} W, experimental {}",
+            settings.electricity_price_per_kwh,
+            settings.currency,
+            settings.cpu_threads_percent,
+            settings.gpu_power_watts,
+            settings.allow_experimental
         ),
     );
     Ok(settings)
@@ -154,6 +169,20 @@ pub struct PoolInput {
     priority: i64,
     pool_fee_percent: f64,
     allow_private_host: bool,
+    /// None keeps the stored password, "" removes it, anything else is
+    /// encrypted with Windows DPAPI and stored.
+    #[serde(default)]
+    password: Option<String>,
+}
+
+fn check_pool_password(pw: &str) -> CmdResult<()> {
+    if pw.chars().count() > 128 {
+        return Err("the pool password can be at most 128 characters".into());
+    }
+    if pw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("the pool password cannot contain spaces or control characters".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -179,6 +208,15 @@ pub fn save_pool(state: State<'_, AppState>, input: PoolInput) -> CmdResult<Vec<
     if !(input.pool_fee_percent.is_finite() && (0.0..100.0).contains(&input.pool_fee_percent)) {
         return Err("pool fee must be between 0% and 100%".into());
     }
+    // Encrypt before touching the database, so a failure stores nothing.
+    let encrypted = match input.password.as_deref() {
+        None => None,
+        Some("") => Some(None),
+        Some(pw) => {
+            check_pool_password(pw)?;
+            Some(Some(security_manager::dpapi::protect_str(pw).map_err(err)?))
+        }
+    };
     let conn = lock(&state.db);
     let id = db::save_pool(
         &conn,
@@ -193,7 +231,22 @@ pub fn save_pool(state: State<'_, AppState>, input: PoolInput) -> CmdResult<Vec<
         now_unix(),
     )
     .map_err(err)?;
-    audit(&conn, AuditAction::PoolSaved, format!("pool #{id} {} {}", input.coin, endpoint.to_url()));
+    let password_note = match &encrypted {
+        Some(Some(blob)) => {
+            db::set_pool_password(&conn, id, Some(blob)).map_err(err)?;
+            ", password stored encrypted"
+        }
+        Some(None) => {
+            db::set_pool_password(&conn, id, None).map_err(err)?;
+            ", password removed"
+        }
+        None => "",
+    };
+    audit(
+        &conn,
+        AuditAction::PoolSaved,
+        format!("pool #{id} {} {}{password_note}", input.coin, endpoint.to_url()),
+    );
     db::list_pools(&conn).map_err(err)
 }
 
@@ -252,12 +305,14 @@ pub fn delete_wallet(state: State<'_, AppState>, id: i64) -> CmdResult<Vec<Walle
 
 #[derive(Serialize)]
 pub struct BackendInspection {
+    backend: BackendKind,
     path: String,
     file_name: String,
     sha256: String,
     size_bytes: u64,
     trusted: bool,
-    looks_like_xmrig: bool,
+    /// The file name looks like the backend chosen (a hint, not a check).
+    looks_like_expected: bool,
 }
 
 fn checked_backend_path(path: &str) -> CmdResult<(PathBuf, u64)> {
@@ -279,8 +334,22 @@ fn checked_backend_path(path: &str) -> CmdResult<(PathBuf, u64)> {
     Ok((p, meta.len()))
 }
 
+fn name_matches(backend: BackendKind, file_name: &str) -> bool {
+    let n = file_name.to_ascii_lowercase();
+    match backend {
+        BackendKind::Xmrig => n.starts_with("xmrig"),
+        BackendKind::Trex => n.starts_with("t-rex") || n.starts_with("trex"),
+        BackendKind::Teamredminer => n.starts_with("teamredminer"),
+    }
+}
+
 #[tauri::command]
-pub async fn inspect_backend(state: State<'_, AppState>, path: String) -> CmdResult<BackendInspection> {
+pub async fn inspect_backend(
+    state: State<'_, AppState>,
+    path: String,
+    backend: Option<BackendKind>,
+) -> CmdResult<BackendInspection> {
+    let backend = backend.unwrap_or(BackendKind::Xmrig);
     let (p, size) = checked_backend_path(&path)?;
     let sha256 = mining_orchestrator::sha256_file(&p).map_err(err)?;
     let path_str = p.display().to_string();
@@ -288,11 +357,12 @@ pub async fn inspect_backend(state: State<'_, AppState>, path: String) -> CmdRes
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let trusted = db::find_trusted_backend(&lock(&state.db), "xmrig", &path_str)
+    let trusted = db::find_trusted_backend(&lock(&state.db), backend.id(), &path_str)
         .map_err(err)?
         .is_some_and(|r| r.sha256 == sha256);
     Ok(BackendInspection {
-        looks_like_xmrig: file_name.to_ascii_lowercase().starts_with("xmrig"),
+        backend,
+        looks_like_expected: name_matches(backend, &file_name),
         path: path_str,
         file_name,
         sha256,
@@ -304,7 +374,13 @@ pub async fn inspect_backend(state: State<'_, AppState>, path: String) -> CmdRes
 /// Trust exactly the file the user inspected: the hash they confirmed
 /// must still match.
 #[tauri::command]
-pub async fn trust_backend(state: State<'_, AppState>, path: String, sha256: String) -> CmdResult<Settings> {
+pub async fn trust_backend(
+    state: State<'_, AppState>,
+    path: String,
+    sha256: String,
+    backend: Option<BackendKind>,
+) -> CmdResult<Settings> {
+    let backend = backend.unwrap_or(BackendKind::Xmrig);
     let (p, size) = checked_backend_path(&path)?;
     let actual = mining_orchestrator::sha256_file(&p).map_err(err)?;
     if actual != sha256.trim().to_ascii_lowercase() {
@@ -312,11 +388,22 @@ pub async fn trust_backend(state: State<'_, AppState>, path: String, sha256: Str
     }
     let path_str = p.display().to_string();
     let conn = lock(&state.db);
-    db::trust_backend(&conn, "xmrig", &path_str, &actual, size, now_unix()).map_err(err)?;
+    db::trust_backend(&conn, backend.id(), &path_str, &actual, size, now_unix()).map_err(err)?;
     let mut settings = db::load_settings(&conn).map_err(err)?;
-    settings.xmrig_path = Some(path_str.clone());
+    settings.set_backend_path(backend, Some(path_str.clone()));
     db::save_settings(&conn, &settings, now_unix()).map_err(err)?;
-    audit(&conn, AuditAction::BackendTrusted, format!("XMRig {path_str} sha256 {actual}"));
+    audit(&conn, AuditAction::BackendTrusted, format!("{backend} {path_str} sha256 {actual}"));
+    Ok(settings)
+}
+
+/// Stop using a backend. The trust record stays in the audit history.
+#[tauri::command]
+pub fn forget_backend(state: State<'_, AppState>, backend: BackendKind) -> CmdResult<Settings> {
+    let conn = lock(&state.db);
+    let mut settings = db::load_settings(&conn).map_err(err)?;
+    settings.set_backend_path(backend, None);
+    db::save_settings(&conn, &settings, now_unix()).map_err(err)?;
+    audit(&conn, AuditAction::SettingsChanged, format!("{backend} executable removed from Settings"));
     Ok(settings)
 }
 
@@ -335,6 +422,69 @@ pub async fn start_session(state: State<'_, AppState>, input: StartInput) -> Cmd
         Err(e) => state.log.warn(&format!("start rejected: {e}")),
     }
     result
+}
+
+/// Start Smart Mining over the coins the user picked. Fetches live data
+/// first if the cached figures are older than 15 minutes.
+#[tauri::command]
+pub async fn start_smart_session(state: State<'_, AppState>, input: SmartStartInput) -> CmdResult<StatusView> {
+    let currency = db::load_settings(&lock(&state.db)).map_err(err)?.currency;
+    let stale = lock(&state.market)
+        .0
+        .as_ref()
+        .map_or(true, |r| r.currency != currency || now_unix().saturating_sub(r.fetched_at) > 15 * 60);
+    if stale {
+        let state_ref: &AppState = &state;
+        state_ref.refresh_market(&currency);
+    }
+    let report = lock(&state.market).0.clone();
+    let readings = hardware_manager::read_system();
+    let mut controller = lock(&state.controller);
+    let conn = lock(&state.db);
+    let settings = db::load_settings(&conn).map_err(err)?;
+    let hardware = state.hardware_report();
+    let result = controller.start_smart(&conn, &settings, &hardware, &readings, report.as_ref(), input);
+    match &result {
+        Ok(s) => state.log.info(&format!("smart session started: {}", s.label)),
+        Err(e) => state.log.warn(&format!("smart start rejected: {e}")),
+    }
+    result
+}
+
+#[derive(Serialize)]
+pub struct MeasuredHashrate {
+    coin: CoinId,
+    hashrate: f64,
+    samples: i64,
+}
+
+/// Average hashrate this computer has achieved per coin over 30 days.
+#[tauri::command]
+pub fn measured_hashrates(state: State<'_, AppState>) -> CmdResult<Vec<MeasuredHashrate>> {
+    let conn = lock(&state.db);
+    let since = now_unix().saturating_sub(30 * 24 * 3600);
+    let mut out = Vec::new();
+    for coin in CoinId::ALL {
+        if let Some((hashrate, samples)) = db::measured_hashrate(&conn, coin, since).map_err(err)? {
+            out.push(MeasuredHashrate { coin, hashrate, samples });
+        }
+    }
+    Ok(out)
+}
+
+/// Ask GitHub whether a newer release exists. Never downloads anything.
+#[tauri::command]
+pub async fn check_for_updates(state: State<'_, AppState>) -> CmdResult<crate::updates::UpdateInfo> {
+    let info = tauri::async_runtime::spawn_blocking(|| crate::updates::check(now_unix()))
+        .await
+        .map_err(err)?;
+    *lock(&state.update) = Some(info.clone());
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn open_release_page(url: String) -> CmdResult<()> {
+    crate::updates::open_release_page(&url)
 }
 
 #[tauri::command]
@@ -377,6 +527,8 @@ pub fn get_status(state: State<'_, AppState>) -> CmdResult<StatusView> {
 pub struct SystemView {
     readings: hardware_manager::SystemReadings,
     required_free_mb: u64,
+    /// Free memory a GPU miner needs (its data set lives on the card).
+    gpu_required_free_mb: u64,
     randomx_mode: guards::RandomxMode,
     blockers: Vec<String>,
 }
@@ -390,6 +542,7 @@ pub fn get_system(state: State<'_, AppState>) -> CmdResult<SystemView> {
         blockers: guards::start_blockers(&readings, &g),
         readings,
         required_free_mb: g.required_free_mb,
+        gpu_required_free_mb: crate::settings::GPU_REQUIRED_FREE_MB,
         randomx_mode: settings.randomx_mode,
     })
 }
@@ -540,7 +693,7 @@ pub async fn estimate_profitability(state: State<'_, AppState>, inputs: Vec<Calc
     let policy = SwitchPolicy {
         min_improvement_fraction: settings.min_improvement_percent / 100.0,
         min_improvement_per_day: 0.0,
-        min_secs_between_switches: settings.min_minutes_between_switches * 60,
+        min_secs_between_switches: settings.min_minutes_between_switches.saturating_mul(60),
     };
     let ranking = rank(&candidates, &prefs, now);
     let context = MiningContext {

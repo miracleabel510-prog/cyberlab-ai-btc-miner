@@ -1,5 +1,6 @@
-//! Bitcoin, Litecoin and Dogecoin addresses: legacy base58check (P2PKH,
-//! P2SH) and native SegWit (Bech32 v0, Bech32m v1+).
+//! Bitcoin-family addresses: legacy base58check (P2PKH, P2SH) and native
+//! SegWit (Bech32 v0, Bech32m v1+). Covers Bitcoin, Litecoin, Dogecoin and
+//! Ravencoin, which share the format with different version bytes.
 
 use crate::base58check::{self, Base58Error};
 use crate::bech32::{self, Bech32Error};
@@ -11,6 +12,9 @@ pub struct Network {
     pub testnet_versions: &'static [u8],
     pub segwit_hrp: Option<&'static str>,
     pub testnet_hrps: &'static [&'static str],
+    /// Published burn addresses: valid checksums, but coins sent there are
+    /// destroyed, so they are refused as payout addresses.
+    pub burn: &'static [&'static str],
 }
 
 pub const BITCOIN: Network = Network {
@@ -19,6 +23,7 @@ pub const BITCOIN: Network = Network {
     testnet_versions: &[0x6f, 0xc4],
     segwit_hrp: Some("bc"),
     testnet_hrps: &["tb", "bcrt"],
+    burn: &[],
 };
 
 pub const LITECOIN: Network = Network {
@@ -28,6 +33,7 @@ pub const LITECOIN: Network = Network {
     testnet_versions: &[0x6f, 0xc4, 0x3a],
     segwit_hrp: Some("ltc"),
     testnet_hrps: &["tltc", "rltc"],
+    burn: &[],
 };
 
 pub const DOGECOIN: Network = Network {
@@ -36,6 +42,25 @@ pub const DOGECOIN: Network = Network {
     testnet_versions: &[0x71, 0xc4],
     segwit_hrp: None,
     testnet_hrps: &[],
+    burn: &[],
+};
+
+pub const RAVENCOIN: Network = Network {
+    p2pkh: &[0x3c],
+    p2sh: &[0x7a],
+    testnet_versions: &[0x6f, 0xc4],
+    segwit_hrp: None,
+    testnet_hrps: &[],
+    // The asset-layer burn addresses defined by Ravencoin's consensus rules.
+    burn: &[
+        "RXissueAssetXXXXXXXXXXXXXXXXXhhZGt",
+        "RXReissueAssetXXXXXXXXXXXXXXVEFAWu",
+        "RXissueSubAssetXXXXXXXXXXXXXWcwhwL",
+        "RXissueUniqueAssetXXXXXXXXXXWEAe58",
+        "RXissueRestrictedXXXXXXXXXXXXzJZ1q",
+        "RXaddTagBurnXXXXXXXXXXXXXXXXZQm5ya",
+        "RXBurnXXXXXXXXXXXXXXXXXXXXXXWUo9FV",
+    ],
 };
 
 fn starts_with_hrp(addr: &str, hrp: &str) -> bool {
@@ -71,6 +96,9 @@ fn validate_segwit(hrp: &str, addr: &str) -> Result<AddressKind, AddressError> {
 }
 
 fn validate_base58(net: &Network, addr: &str) -> Result<AddressKind, AddressError> {
+    if net.burn.contains(&addr) {
+        return Err(AddressError::BurnAddress);
+    }
     if !(25..=35).contains(&addr.len()) {
         return Err(AddressError::WrongLength);
     }

@@ -162,3 +162,8 @@ td.notes { color: var(--muted); max-width: 46ch; }
 .checklist .mark { font-family: var(--mono); width: 16px; flex: none; }
 .decision { font-size: 15px; line-height: 1.5; }
 .hash { word-break: break-all; font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.section-title { margin-top: 6px; }
+.row { display: flex; }
+.coin-pick { display: grid; grid-template-columns: auto 90px 1fr 1fr 150px; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid #172138; }
+.coin-pick:last-child { border-bottom: none; }
+.coin-pick .coin { font-weight: 600; }

@@ -15,6 +15,7 @@ use std::time::Duration;
 const MIGRATIONS: &[&str] = &[
     include_str!("../../../../database/migrations/0001_init.sql"),
     include_str!("../../../../database/migrations/0002_asics.sql"),
+    include_str!("../../../../database/migrations/0003_gpu_and_secrets.sql"),
 ];
 
 pub type DbResult<T> = rusqlite::Result<T>;
@@ -224,10 +225,14 @@ pub struct PoolRecord {
     pub allow_private_host: bool,
     pub consecutive_failures: i64,
     pub cooldown_until: Option<i64>,
+    /// A DPAPI-encrypted password is stored. The password itself is never
+    /// sent to the UI.
+    pub has_password: bool,
 }
 
 const POOL_COLUMNS: &str = "id, coin, label, url, worker_name, priority, pool_fee_percent, \
-                            allow_private_host, consecutive_failures, cooldown_until";
+                            allow_private_host, consecutive_failures, cooldown_until, \
+                            password_dpapi IS NOT NULL";
 
 fn pool_from_row(r: &rusqlite::Row<'_>) -> DbResult<PoolRecord> {
     Ok(PoolRecord {
@@ -241,6 +246,7 @@ fn pool_from_row(r: &rusqlite::Row<'_>) -> DbResult<PoolRecord> {
         allow_private_host: r.get(7)?,
         consecutive_failures: r.get(8)?,
         cooldown_until: r.get(9)?,
+        has_password: r.get(10)?,
     })
 }
 
@@ -296,6 +302,26 @@ pub fn save_pool(
             Ok(conn.last_insert_rowid())
         }
     }
+}
+
+/// Store (Some) or clear (None) a pool's DPAPI-encrypted password.
+pub fn set_pool_password(conn: &Connection, id: i64, encrypted: Option<&[u8]>) -> DbResult<()> {
+    conn.execute(
+        "UPDATE mining_pools SET password_dpapi = ?1 WHERE id = ?2",
+        params![encrypted, id],
+    )?;
+    Ok(())
+}
+
+/// The encrypted password, if one is stored.
+pub fn pool_password(conn: &Connection, id: i64) -> DbResult<Option<Vec<u8>>> {
+    conn.query_row(
+        "SELECT password_dpapi FROM mining_pools WHERE id = ?1",
+        params![id],
+        |r| -> DbResult<Option<Vec<u8>>> { r.get(0) },
+    )
+    .optional()
+    .map(Option::flatten)
 }
 
 pub fn delete_pool(conn: &Connection, id: i64) -> DbResult<usize> {
@@ -476,20 +502,37 @@ pub fn record_shares(conn: &Connection, id: i64, now: UnixSeconds, accepted: u64
     Ok(())
 }
 
-pub fn record_metrics(
-    conn: &Connection,
-    id: i64,
-    now: UnixSeconds,
-    h10: Option<f64>,
-    h60: Option<f64>,
-    h15m: Option<f64>,
-) -> DbResult<()> {
+/// One row of live readings for a session.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MetricRow {
+    pub hashrate_10s: Option<f64>,
+    pub hashrate_60s: Option<f64>,
+    pub hashrate_15m: Option<f64>,
+    pub temperature_c: Option<f64>,
+    pub power_watts: Option<f64>,
+}
+
+pub fn record_metrics(conn: &Connection, id: i64, now: UnixSeconds, m: &MetricRow) -> DbResult<()> {
     conn.execute(
-        "INSERT INTO performance_metrics (session_id, recorded_at, hashrate_10s, hashrate_60s, hashrate_15m)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id, ts(now), h10, h60, h15m],
+        "INSERT INTO performance_metrics
+            (session_id, recorded_at, hashrate_10s, hashrate_60s, hashrate_15m, temperature_c, power_watts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![id, ts(now), m.hashrate_10s, m.hashrate_60s, m.hashrate_15m, m.temperature_c, m.power_watts],
     )?;
     Ok(())
+}
+
+/// Average one-minute hashrate this machine achieved on a coin since
+/// `since`, with the number of samples behind it.
+pub fn measured_hashrate(conn: &Connection, coin: CoinId, since: UnixSeconds) -> DbResult<Option<(f64, i64)>> {
+    let (avg, n): (Option<f64>, i64) = conn.query_row(
+        "SELECT AVG(m.hashrate_60s), COUNT(m.hashrate_60s)
+           FROM performance_metrics m JOIN mining_sessions s ON s.id = m.session_id
+          WHERE s.coin = ?1 AND m.recorded_at >= ?2 AND m.hashrate_60s > 0",
+        params![coin.ticker(), ts(since)],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(avg.filter(|a| a.is_finite() && *a > 0.0).map(|a| (a, n)))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -723,7 +766,7 @@ mod tests {
         let wallet = insert_wallet(&conn, CoinId::Xmr, "w", "4abc", "monero_standard", 1).unwrap();
         let id = insert_session(&conn, CoinId::Xmr, "manual", pool, wallet, "u", "xmrig", &"a".repeat(64), 42, 10).unwrap();
         record_shares(&conn, id, 20, 5, 1).unwrap();
-        record_metrics(&conn, id, 20, Some(1.0), Some(2.0), None).unwrap();
+        record_metrics(&conn, id, 20, &MetricRow { hashrate_10s: Some(1.0), hashrate_60s: Some(2.0), ..MetricRow::default() }).unwrap();
 
         let recovered = recover_dangling_sessions(&conn, 30).unwrap();
         assert_eq!(recovered.len(), 1);
@@ -748,5 +791,46 @@ mod tests {
         record_asic_sample(&conn, id, 10, &asic_manager::AsicStatus::default()).unwrap();
         assert_eq!(delete_asic(&conn, id).unwrap(), 1);
         assert!(list_asics(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pool_passwords_are_stored_encrypted_only() {
+        let conn = memory_db();
+        let pool = save_pool(&conn, None, CoinId::Rvn, "p", "stratum+tcp://rvn.example.com:6060", "rig1", 0, 1.0, false, 1).unwrap();
+        assert!(!get_pool(&conn, pool).unwrap().unwrap().has_password);
+        assert_eq!(pool_password(&conn, pool).unwrap(), None);
+        set_pool_password(&conn, pool, Some(&[9, 8, 7])).unwrap();
+        assert!(get_pool(&conn, pool).unwrap().unwrap().has_password);
+        assert_eq!(pool_password(&conn, pool).unwrap(), Some(vec![9, 8, 7]));
+        // Editing the pool keeps the password.
+        save_pool(&conn, Some(pool), CoinId::Rvn, "p2", "stratum+tcp://rvn.example.com:6060", "rig1", 0, 1.0, false, 2).unwrap();
+        assert!(get_pool(&conn, pool).unwrap().unwrap().has_password);
+        set_pool_password(&conn, pool, None).unwrap();
+        assert!(!get_pool(&conn, pool).unwrap().unwrap().has_password);
+        assert_eq!(pool_password(&conn, 999).unwrap(), None);
+    }
+
+    #[test]
+    fn gpu_backends_can_be_trusted() {
+        let conn = memory_db();
+        trust_backend(&conn, "trex", "C:/m/t-rex.exe", &"d".repeat(64), 10, 1).unwrap();
+        trust_backend(&conn, "teamredminer", "C:/m/teamredminer.exe", &"e".repeat(64), 10, 1).unwrap();
+        assert!(trust_backend(&conn, "lolminer", "C:/m/lolminer.exe", &"f".repeat(64), 10, 1).is_err());
+        assert_eq!(find_trusted_backend(&conn, "trex", "C:/m/t-rex.exe").unwrap().unwrap().size_bytes, 10);
+    }
+
+    #[test]
+    fn measured_hashrate_averages_recent_samples() {
+        let conn = memory_db();
+        let pool = save_pool(&conn, None, CoinId::Etc, "p", "stratum+tcp://etc.example.com:1010", "rig1", 0, 1.0, false, 1).unwrap();
+        let wallet = insert_wallet(&conn, CoinId::Etc, "w", "0xabc", "evm", 1).unwrap();
+        let id = insert_session(&conn, CoinId::Etc, "smart", pool, wallet, "u", "trex", &"a".repeat(64), 7, 10).unwrap();
+        for (at, h) in [(5, 10.0), (20, 60.0e6), (30, 62.0e6)] {
+            let row = MetricRow { hashrate_60s: Some(h), temperature_c: Some(70.0), power_watts: Some(120.0), ..MetricRow::default() };
+            record_metrics(&conn, id, at, &row).unwrap();
+        }
+        let (avg, n) = measured_hashrate(&conn, CoinId::Etc, 15).unwrap().unwrap();
+        assert_eq!((avg, n), (61.0e6, 2));
+        assert_eq!(measured_hashrate(&conn, CoinId::Rvn, 0).unwrap(), None);
     }
 }

@@ -4,20 +4,28 @@
 //! stores or accepts seed phrases or private keys, and it refuses input
 //! that looks like one so a user cannot paste a secret by mistake.
 //!
-//! Fully checked, including checksums:
+//! Every coin in the registry is checked, including checksums:
 //! * Monero: network prefix, length, base58 blocks, Keccak checksum.
 //! * Bitcoin, Litecoin: legacy base58check (P2PKH, P2SH) and native SegWit
 //!   (Bech32 v0, Bech32m Taproot).
-//! * Dogecoin: base58check (P2PKH, P2SH).
+//! * Dogecoin, Ravencoin: base58check (P2PKH, P2SH). Ravencoin's published
+//!   burn addresses are refused.
+//! * Ethereum Classic: EIP-55 checksum; all-lowercase addresses have no
+//!   checksum and are flagged.
+//! * Zcash: transparent t-addresses (pools pay out to these).
+//! * Ergo: base58 with a BLAKE2b-256 checksum (P2PK and P2SH).
 //!
-//! Other coins return [`AddressError::NotYetSupported`] until their
-//! integration lands, which fails closed: nothing can be mined to an
-//! address we cannot verify.
+//! A coin without a validator would return
+//! [`AddressError::NotYetSupported`], which fails closed: nothing can be
+//! mined to an address we cannot verify.
 
 mod base58check;
 mod bech32;
 mod bitcoin_family;
+mod ergo;
+mod evm;
 mod monero_base58;
+mod zcash;
 
 pub use hashes::keccak256;
 
@@ -44,6 +52,14 @@ pub enum AddressKind {
     SegwitScriptHash,
     /// SegWit v1 (P2TR).
     Taproot,
+    /// Ethereum Classic address with a valid EIP-55 checksum.
+    EvmChecksummed,
+    /// Ethereum Classic address written in one case: no checksum to check.
+    EvmUnchecksummed,
+    /// Ergo pay-to-public-key (wallet address, "9…").
+    ErgoP2pk,
+    /// Ergo pay-to-script-hash.
+    ErgoP2sh,
 }
 
 impl AddressKind {
@@ -57,7 +73,17 @@ impl AddressKind {
             AddressKind::SegwitKeyHash => "Native SegWit (P2WPKH)",
             AddressKind::SegwitScriptHash => "Native SegWit script (P2WSH)",
             AddressKind::Taproot => "Taproot (P2TR)",
+            AddressKind::EvmChecksummed => "Checksummed address (EIP-55)",
+            AddressKind::EvmUnchecksummed => "Address without checksum: double-check every character",
+            AddressKind::ErgoP2pk => "Wallet address (P2PK)",
+            AddressKind::ErgoP2sh => "Script-hash address (P2SH)",
         }
+    }
+
+    /// True when the address format has no checksum, so a typo cannot be
+    /// detected.
+    pub fn unchecked(self) -> bool {
+        matches!(self, AddressKind::EvmUnchecksummed)
     }
 }
 
@@ -72,6 +98,8 @@ pub enum AddressError {
     WrongNetwork(&'static str),
     UnknownPrefix,
     UnsupportedAddressType,
+    NeedsTransparentAddress,
+    BurnAddress,
     NotYetSupported(CoinId),
 }
 
@@ -95,6 +123,12 @@ impl fmt::Display for AddressError {
             AddressError::UnsupportedAddressType => {
                 f.write_str("this address uses a newer format that payouts don't support yet")
             }
+            AddressError::NeedsTransparentAddress => {
+                f.write_str("mining pools pay out to transparent addresses; use a t1… or t3… address")
+            }
+            AddressError::BurnAddress => {
+                f.write_str("this is a burn address: coins sent to it are destroyed and can never be spent")
+            }
             AddressError::NotYetSupported(c) => {
                 write!(f, "{c} payout addresses cannot be verified yet")
             }
@@ -111,7 +145,8 @@ fn reject_secrets(input: &str) -> Result<(), AddressError> {
         return Err(AddressError::LooksLikeSeedPhrase);
     }
     let compact = input.trim();
-    if compact.len() == 64 && compact.chars().all(|c| c.is_ascii_hexdigit()) {
+    let hex = compact.strip_prefix("0x").unwrap_or(compact);
+    if hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(AddressError::LooksLikePrivateKey);
     }
     let lower = compact.to_ascii_lowercase();
@@ -133,7 +168,10 @@ pub fn validate_payout_address(coin: CoinId, address: &str) -> Result<AddressKin
         CoinId::Btc => bitcoin_family::validate(&bitcoin_family::BITCOIN, address),
         CoinId::Ltc => bitcoin_family::validate(&bitcoin_family::LITECOIN, address),
         CoinId::Doge => bitcoin_family::validate(&bitcoin_family::DOGECOIN, address),
-        other => Err(AddressError::NotYetSupported(other)),
+        CoinId::Rvn => bitcoin_family::validate(&bitcoin_family::RAVENCOIN, address),
+        CoinId::Etc => evm::validate(address),
+        CoinId::Zec => zcash::validate(address),
+        CoinId::Erg => ergo::validate(address),
     }
 }
 
@@ -240,10 +278,65 @@ mod tests {
     }
 
     #[test]
-    fn unverifiable_coins_fail_closed() {
+    fn made_up_addresses_fail() {
+        assert!(validate_payout_address(CoinId::Rvn, "RAnyThingAtAll1234567890abcdefgh").is_err());
+        assert!(validate_payout_address(CoinId::Etc, "0xNotAnAddress").is_err());
+        assert!(validate_payout_address(CoinId::Erg, "9NotAnErgoAddress").is_err());
+        assert!(validate_payout_address(CoinId::Zec, "t1NotAZcashAddress").is_err());
+    }
+
+    #[test]
+    fn every_coin_has_a_validator() {
+        for coin in CoinId::ALL {
+            assert_ne!(
+                validate_payout_address(coin, "x"),
+                Err(AddressError::NotYetSupported(coin)),
+                "{coin} has no address validator"
+            );
+        }
+    }
+
+    #[test]
+    fn ravencoin() {
+        use AddressKind::*;
+        let addr = |version: u8| base58check::encode_check(&[&[version][..], &[0u8; 20]].concat());
+        // Same strings as an independent Python base58check encoder.
+        assert_eq!(addr(0x3c), "R9HC5WtHbpoa51NCUAz86XLCmGTbkf45NT");
+        assert_eq!(validate_payout_address(CoinId::Rvn, &addr(0x3c)), Ok(LegacyKeyHash));
+        assert_eq!(validate_payout_address(CoinId::Rvn, &addr(0x7a)), Ok(ScriptHash));
+        assert_eq!(validate_payout_address(CoinId::Rvn, &addr(0x6f)), Err(AddressError::WrongNetwork("testnet")));
+        // A Bitcoin address is not a Ravencoin address.
         assert_eq!(
-            validate_payout_address(CoinId::Rvn, "RAnyThingAtAll1234567890abcdefgh"),
-            Err(AddressError::NotYetSupported(CoinId::Rvn))
+            validate_payout_address(CoinId::Rvn, "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"),
+            Err(AddressError::UnknownPrefix)
+        );
+        // Burn addresses have valid checksums but destroy coins.
+        for burn in bitcoin_family::RAVENCOIN.burn {
+            assert!(base58check::decode_check(burn).is_ok(), "{burn}");
+            assert_eq!(validate_payout_address(CoinId::Rvn, burn), Err(AddressError::BurnAddress));
+        }
+    }
+
+    #[test]
+    fn other_coins_dispatch() {
+        assert_eq!(
+            validate_payout_address(CoinId::Etc, "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"),
+            Ok(AddressKind::EvmChecksummed)
+        );
+        assert_eq!(
+            validate_payout_address(CoinId::Erg, "9gqhrGQN3eQmTFAW9J6KNX8ffUhe8BmTesE45b9nBmL7VJohhtY"),
+            Ok(AddressKind::ErgoP2pk)
+        );
+        assert_eq!(
+            validate_payout_address(CoinId::Zec, "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs"),
+            Ok(AddressKind::LegacyKeyHash)
+        );
+        // 64 hex characters are refused as a possible private key, with or
+        // without a 0x prefix.
+        assert_eq!(validate_payout_address(CoinId::Etc, &"b".repeat(64)), Err(AddressError::LooksLikePrivateKey));
+        assert_eq!(
+            validate_payout_address(CoinId::Etc, &format!("0x{}", "c".repeat(64))),
+            Err(AddressError::LooksLikePrivateKey)
         );
     }
 

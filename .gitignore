@@ -9,3 +9,5 @@ apps/windows/src-tauri/gen/
 .env.local
 .DS_Store
 Thumbs.db
+signing.json
+*.pfx

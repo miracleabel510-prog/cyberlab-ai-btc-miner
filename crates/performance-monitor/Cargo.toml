@@ -7,9 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
-serde = ["dep:serde", "mining-core/serde", "hardware-manager/serde"]
+serde = ["dep:serde", "mining-core/serde", "hardware-manager/serde", "asic-manager/serde"]
 
 [dependencies]
 mining-core.workspace = true
 hardware-manager.workspace = true
+asic-manager.workspace = true
 serde = { workspace = true, optional = true }

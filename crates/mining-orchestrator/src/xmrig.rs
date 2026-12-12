@@ -29,6 +29,9 @@ pub struct XmrigConfig {
     pub donate_level: u8,
     /// "auto", "fast" or "light".
     pub randomx_mode: &'static str,
+    /// Pool password, if the pool needs one. Otherwise the worker name is
+    /// sent, which is what most Monero pools expect.
+    pub password: Option<String>,
 }
 
 impl XmrigConfig {
@@ -38,7 +41,7 @@ impl XmrigConfig {
             "--coin=monero".to_string(),
             format!("--url={}", self.pool_host_port),
             format!("--user={}", self.wallet),
-            format!("--pass={}", self.worker),
+            format!("--pass={}", self.password.as_deref().unwrap_or(&self.worker)),
             format!("--rig-id={}", self.worker),
             "--keepalive".to_string(),
             format!("--cpu-max-threads-hint={}", self.cpu_max_threads_hint.clamp(1, 100)),
@@ -74,6 +77,7 @@ mod tests {
             api_token: "tok".into(),
             donate_level: 1,
             randomx_mode: "auto",
+            password: None,
         }
     }
 
@@ -98,5 +102,15 @@ mod tests {
         assert!(a.contains(&"--donate-level=1".to_string()));
         let a = XmrigConfig { cpu_max_threads_hint: 200, ..cfg() }.args();
         assert!(a.contains(&"--cpu-max-threads-hint=100".to_string()));
+    }
+
+    #[test]
+    fn pool_password_replaces_the_worker_name() {
+        let mut c = cfg();
+        assert!(c.args().contains(&"--pass=rig1".to_string()));
+        c.password = Some("s3cret".into());
+        let a = c.args();
+        assert!(a.contains(&"--pass=s3cret".to_string()));
+        assert!(a.contains(&"--rig-id=rig1".to_string()));
     }
 }

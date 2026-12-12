@@ -9,32 +9,10 @@ import {
   type ExclusionReason,
 } from "../api";
 import { useAppData } from "../AppData";
+import { HashInput } from "../components/HashInput";
 import { Banner, Card, Field, NumberInput, PageHead, Pill, errorText } from "../components/ui";
 import { STATUS_TEXT, STATUS_TONE, formatMoney, formatNumber, formatRate, formatTime } from "../format";
-
-const UNITS = [
-  { label: "H/s", factor: 1 },
-  { label: "kH/s", factor: 1e3 },
-  { label: "MH/s", factor: 1e6 },
-  { label: "GH/s", factor: 1e9 },
-  { label: "TH/s", factor: 1e12 },
-  { label: "PH/s", factor: 1e15 },
-  { label: "EH/s", factor: 1e18 },
-];
-
-function HashInput(props: { value: number; onChange: (hs: number) => void; defaultUnit?: number }) {
-  const [unit, setUnit] = useState(props.defaultUnit ?? 1e3);
-  return (
-    <div style={{ display: "grid", gridTemplateColumns: "1fr 84px", gap: 6 }}>
-      <NumberInput value={props.value ? props.value / unit : 0} onChange={(v) => props.onChange((v ?? 0) * unit)} min={0} />
-      <select value={unit} onChange={(e) => setUnit(Number(e.target.value))} aria-label="Unit">
-        {UNITS.map((u) => (
-          <option key={u.label} value={u.factor}>{u.label}</option>
-        ))}
-      </select>
-    </div>
-  );
-}
+import { SmartSession } from "./SmartSession";
 
 const ACTION_LABEL: Record<Decision["action"], string> = {
   start: "Mine",
@@ -89,14 +67,16 @@ function decisionText(d: Decision, currency: string, pct: number): { tone: "good
 
 export function SmartMining() {
   const { coins, settings, status } = useAppData();
-  const liveHash = status?.live?.hashrate_60s ?? null;
+  const liveHash = status?.live?.hashrate_60s ?? status?.live?.hashrate_10s ?? null;
+  const liveCoin = status?.state.state === "mining" ? status.state.coin : null;
   const blockTime = (c: CoinId) => coins.find((x) => x.coin === c)?.target_block_time_secs ?? 60;
+  const isGpu = (c: CoinId) => !(coins.find((x) => x.coin === c)?.viable_compute.includes("cpu") ?? false);
 
   const blank = (coin: CoinId): CalcInput => ({
     coin,
-    hashrate: coin === "XMR" && liveHash ? liveHash : 0,
-    power_watts: coin === "XMR" ? settings?.cpu_power_watts ?? 65 : 150,
-    hashrate_measured: coin === "XMR" && !!liveHash,
+    hashrate: coin === liveCoin && liveHash ? liveHash : settings?.smart_hashrates[coin] ?? 0,
+    power_watts: isGpu(coin) ? settings?.gpu_power_watts ?? 150 : settings?.cpu_power_watts ?? 65,
+    hashrate_measured: coin === liveCoin && !!liveHash,
     network_hashrate: 0,
     block_reward: 0,
     block_time_secs: blockTime(coin),
@@ -106,7 +86,7 @@ export function SmartMining() {
     source: "",
   });
 
-  const [rows, setRows] = useState<CalcInput[]>(() => [blank("XMR")]);
+  const [rows, setRows] = useState<CalcInput[]>(() => [blank(liveCoin ?? "XMR")]);
   const [result, setResult] = useState<CalcResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -165,12 +145,15 @@ export function SmartMining() {
     <>
       <PageHead
         title="Smart Mining"
-        intro="Compares coins by net profit after electricity and pool fees, using the same engine and switching rules that will drive automatic switching. Hashrate alone never decides."
+        intro="Ranks coins by net profit after electricity, pool fees and the miner's developer fee. A Smart session mines the best of the coins you pick and moves to another only when the gain clears your threshold. Hashrate alone never decides."
       />
+      <SmartSession />
+      <h2 className="section-title">Profit calculator</h2>
       <Banner kind="info">
         Press <strong>Fill with live data</strong> to load prices from CoinGecko and network figures from xmrchain.net (Monero),
-        mempool.space (Bitcoin) and litecoinspace.org (Litecoin). Other coins have no free source yet, so type their figures
-        in. Block rewards leave out transaction fees, so estimates err low. Electricity uses your price from Settings:{" "}
+        mempool.space (Bitcoin), litecoinspace.org (Litecoin), Ravencoin's Blockbook explorer, Blockscout (Ethereum Classic)
+        and the Ergo explorer. Dogecoin and Zcash have no free source, so type their figures in. Block rewards leave out
+        transaction fees, so estimates err low. Electricity uses your price from Settings:{" "}
         <strong>{formatMoney(settings?.electricity_price_per_kwh ?? 0, currency)}/kWh</strong>.
       </Banner>
       {market && (
@@ -201,7 +184,7 @@ export function SmartMining() {
           >
             <div className="form-row">
               <Field label="Your hashrate" help={r.hashrate_measured ? "From the running miner" : "Benchmark or published figure"}>
-                <HashInput value={r.hashrate} onChange={(v) => update(i, { hashrate: v, hashrate_measured: false })} />
+                <HashInput value={r.hashrate} defaultUnit={isGpu(r.coin) ? 1e6 : 1e3} onChange={(v) => update(i, { hashrate: v, hashrate_measured: false })} />
               </Field>
               <Field label="Power at the wall (W)">
                 <NumberInput value={r.power_watts} min={0} onChange={(v) => update(i, { power_watts: v ?? 0 })} />

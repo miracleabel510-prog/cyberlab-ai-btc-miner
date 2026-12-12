@@ -5,11 +5,12 @@ mod asics;
 mod commands;
 mod controller;
 mod db;
+mod live_stats;
 mod logging;
 mod market_http;
 mod settings;
 mod state;
-mod xmrig_api;
+mod updates;
 
 use security_manager::{Actor, AuditAction, AuditEvent};
 use tauri::Manager;
@@ -47,7 +48,23 @@ fn main() {
                 &AuditEvent::new(now, Actor::System, AuditAction::AppStarted, format!("v{}", env!("CARGO_PKG_VERSION"))),
             );
 
+            let check_updates = db::load_settings(&conn).map(|s| s.check_updates_on_start).unwrap_or(false);
             app.manage(state::AppState::new(conn, log, notice));
+
+            // Optional, off by default: ask GitHub whether a newer release
+            // exists. Notify only; nothing is downloaded.
+            if check_updates {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    let info = updates::check(mining_core::now_unix());
+                    if let Some(state) = handle.try_state::<state::AppState>() {
+                        if info.newer {
+                            state.log.info(&format!("update available: {:?}", info.latest));
+                        }
+                        *state::lock(&state.update) = Some(info);
+                    }
+                });
+            }
 
             // Background monitor: miner health, stats, resource guards and
             // auto-stop. It never starts a session; it only acts on one the
@@ -86,6 +103,11 @@ fn main() {
             commands::delete_wallet,
             commands::inspect_backend,
             commands::trust_backend,
+            commands::forget_backend,
+            commands::start_smart_session,
+            commands::measured_hashrates,
+            commands::check_for_updates,
+            commands::open_release_page,
             commands::start_session,
             commands::pause_session,
             commands::resume_session,

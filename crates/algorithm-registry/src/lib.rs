@@ -11,6 +11,10 @@
 
 use mining_core::{Algorithm, BackendKind, CoinId, ComputeClass};
 
+use BackendKind::{Teamredminer, Trex, Xmrig};
+
+const GPU_BACKENDS: &[BackendKind] = &[Trex, Teamredminer];
+
 /// How far along an integration is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
@@ -71,10 +75,12 @@ pub struct CoinProfile {
     pub target_block_time_secs: u32,
     /// Hardware classes that can mine this coin competitively.
     pub viable_compute: &'static [ComputeClass],
-    /// State of *our* integration on the viable hardware.
+    /// State of *our* integration on the hardware classes its backends
+    /// cover.
     pub integration: SupportStatus,
-    /// External backend that performs the hashing, if integrated.
-    pub backend: Option<BackendKind>,
+    /// External backends that can perform the hashing, in order of
+    /// preference. Empty when not integrated.
+    pub backends: &'static [BackendKind],
     /// Coins mined at the same time by the same hardware (merged mining).
     pub merge_mined_with: Option<CoinId>,
     pub notes: &'static str,
@@ -83,11 +89,20 @@ pub struct CoinProfile {
 impl CoinProfile {
     /// Support status of this coin on a given hardware class.
     pub fn support_on(&self, class: ComputeClass) -> SupportStatus {
-        if self.viable_compute.contains(&class) {
+        if !self.viable_compute.contains(&class) {
+            SupportStatus::HardwareIncompatible
+        } else if self.backends.iter().any(|b| b.compute() == class) {
             self.integration
         } else {
-            SupportStatus::HardwareIncompatible
+            // Viable hardware, but none of our backends drive it (an
+            // Etchash ASIC, say).
+            SupportStatus::NotYetImplemented
         }
+    }
+
+    /// Backends that can mine this coin on a hardware class.
+    pub fn backends_on(&self, class: ComputeClass) -> impl Iterator<Item = BackendKind> + '_ {
+        self.backends.iter().copied().filter(move |b| b.compute() == class)
     }
 
     /// Best status across the hardware classes the user actually has.
@@ -161,7 +176,7 @@ static COINS: [CoinProfile; 8] = [
         target_block_time_secs: 600,
         viable_compute: &[Asic],
         integration: SupportStatus::NotYetImplemented,
-        backend: None,
+        backends: &[],
         merge_mined_with: None,
         notes: "ASIC only. ASICs mine on their own firmware; the ASICs page \
                 monitors cgminer-compatible ones on your network (experimental).",
@@ -173,7 +188,7 @@ static COINS: [CoinProfile; 8] = [
         target_block_time_secs: 150,
         viable_compute: &[Asic],
         integration: SupportStatus::NotYetImplemented,
-        backend: None,
+        backends: &[],
         merge_mined_with: Some(CoinId::Doge),
         notes: "ASIC only. Scrypt ASICs merge-mine LTC and DOGE together; \
                 monitor them on the ASICs page.",
@@ -185,7 +200,7 @@ static COINS: [CoinProfile; 8] = [
         target_block_time_secs: 60,
         viable_compute: &[Asic],
         integration: SupportStatus::NotYetImplemented,
-        backend: None,
+        backends: &[],
         merge_mined_with: Some(CoinId::Ltc),
         notes: "ASIC only. Scrypt ASICs merge-mine LTC and DOGE together; \
                 monitor them on the ASICs page.",
@@ -197,7 +212,7 @@ static COINS: [CoinProfile; 8] = [
         target_block_time_secs: 120,
         viable_compute: &[Cpu],
         integration: SupportStatus::SupportedExperimental,
-        backend: Some(BackendKind::Xmrig),
+        backends: &[Xmrig],
         merge_mined_with: None,
         notes: "CPU via XMRig, run as a separate process. Experimental until \
                 verified with accepted shares on reference hardware. XMRig \
@@ -209,10 +224,13 @@ static COINS: [CoinProfile; 8] = [
         algorithm: Algorithm::KawPow,
         target_block_time_secs: 60,
         viable_compute: &[Gpu],
-        integration: SupportStatus::NotYetImplemented,
-        backend: None,
+        integration: SupportStatus::SupportedExperimental,
+        backends: GPU_BACKENDS,
         merge_mined_with: None,
-        notes: "GPU. Planned for Phase 3.",
+        notes: "GPU via T-Rex (NVIDIA, 1% developer fee) or TeamRedMiner \
+                (AMD, 2%), run as a separate process. The KAWPOW DAG keeps \
+                growing, so cards with 8 GB of memory are the safe choice. \
+                Experimental until verified with accepted shares.",
     },
     CoinProfile {
         coin: CoinId::Etc,
@@ -220,10 +238,13 @@ static COINS: [CoinProfile; 8] = [
         algorithm: Algorithm::Etchash,
         target_block_time_secs: 13,
         viable_compute: &[Gpu, Asic],
-        integration: SupportStatus::NotYetImplemented,
-        backend: None,
+        integration: SupportStatus::SupportedExperimental,
+        backends: GPU_BACKENDS,
         merge_mined_with: None,
-        notes: "GPU or Etchash ASIC. Planned for Phase 3.",
+        notes: "GPU via T-Rex (NVIDIA, 1% developer fee) or TeamRedMiner \
+                (AMD, 1%). Etchash ASICs mine on their own firmware; monitor \
+                them on the ASICs page. Experimental until verified with \
+                accepted shares.",
     },
     CoinProfile {
         coin: CoinId::Zec,
@@ -232,7 +253,7 @@ static COINS: [CoinProfile; 8] = [
         target_block_time_secs: 75,
         viable_compute: &[Asic],
         integration: SupportStatus::NotYetImplemented,
-        backend: None,
+        backends: &[],
         merge_mined_with: None,
         notes: "ASIC only. GPUs can run Equihash 200,9 but have not been \
                 competitive on Zcash since Equihash ASICs arrived in 2018.",
@@ -243,10 +264,11 @@ static COINS: [CoinProfile; 8] = [
         algorithm: Algorithm::Autolykos2,
         target_block_time_secs: 120,
         viable_compute: &[Gpu],
-        integration: SupportStatus::NotYetImplemented,
-        backend: None,
+        integration: SupportStatus::SupportedExperimental,
+        backends: GPU_BACKENDS,
         merge_mined_with: None,
-        notes: "GPU. Planned for Phase 3.",
+        notes: "GPU via T-Rex (NVIDIA, 2% developer fee) or TeamRedMiner \
+                (AMD, 2%). Experimental until verified with accepted shares.",
     },
 ];
 
@@ -315,7 +337,10 @@ mod tests {
                 p.integration,
                 SupportStatus::SupportedTested | SupportStatus::SupportedExperimental
             );
-            assert_eq!(supported, p.backend.is_some(), "{}", p.coin);
+            assert_eq!(supported, !p.backends.is_empty(), "{}", p.coin);
+            for b in p.backends {
+                assert!(p.viable_compute.contains(&b.compute()), "{} backend {b}", p.coin);
+            }
         }
     }
 
@@ -344,21 +369,39 @@ mod tests {
         assert_eq!(coin(CoinId::Zec).support_on(Gpu), SupportStatus::HardwareIncompatible);
         assert_eq!(coin(CoinId::Xmr).support_on(Gpu), SupportStatus::HardwareIncompatible);
         assert_eq!(coin(CoinId::Xmr).support_on(Cpu), SupportStatus::SupportedExperimental);
+        assert_eq!(coin(CoinId::Rvn).support_on(Cpu), SupportStatus::HardwareIncompatible);
+        assert_eq!(coin(CoinId::Rvn).support_on(Gpu), SupportStatus::SupportedExperimental);
     }
 
     #[test]
     fn runnable_coins_respect_the_experimental_switch() {
         assert!(runnable_coins(&[Cpu, Gpu], false).is_empty());
-        let coins: Vec<_> = runnable_coins(&[Cpu, Gpu], true).iter().map(|p| p.coin).collect();
-        assert_eq!(coins, vec![CoinId::Xmr]);
-        assert!(runnable_coins(&[Gpu], true).is_empty());
+        let ids = |classes: &[ComputeClass]| -> Vec<CoinId> {
+            runnable_coins(classes, true).iter().map(|p| p.coin).collect()
+        };
+        assert_eq!(ids(&[Cpu]), vec![CoinId::Xmr]);
+        assert_eq!(ids(&[Gpu]), vec![CoinId::Rvn, CoinId::Etc, CoinId::Erg]);
+        assert_eq!(ids(&[Cpu, Gpu]), vec![CoinId::Xmr, CoinId::Rvn, CoinId::Etc, CoinId::Erg]);
+        assert!(ids(&[Asic]).is_empty());
     }
 
     #[test]
     fn best_support_prefers_the_most_capable_class() {
         let etc = coin(CoinId::Etc);
         assert_eq!(etc.best_support_on(&[Cpu]), SupportStatus::HardwareIncompatible);
-        assert_eq!(etc.best_support_on(&[Cpu, Gpu]), SupportStatus::NotYetImplemented);
+        assert_eq!(etc.best_support_on(&[Cpu, Gpu]), SupportStatus::SupportedExperimental);
+        // Etchash ASICs are viable but driven by their own firmware.
+        assert_eq!(etc.support_on(Asic), SupportStatus::NotYetImplemented);
         assert_eq!(etc.best_support_on(&[]), SupportStatus::HardwareIncompatible);
+    }
+
+    #[test]
+    fn gpu_coins_use_gpu_backends() {
+        for id in [CoinId::Rvn, CoinId::Etc, CoinId::Erg] {
+            let backends: Vec<_> = coin(id).backends_on(Gpu).collect();
+            assert_eq!(backends, vec![Trex, Teamredminer], "{id}");
+            assert_eq!(coin(id).backends_on(Cpu).count(), 0);
+        }
+        assert_eq!(coin(CoinId::Xmr).backends_on(Cpu).collect::<Vec<_>>(), vec![Xmrig]);
     }
 }

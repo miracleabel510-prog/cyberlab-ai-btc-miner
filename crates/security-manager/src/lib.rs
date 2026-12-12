@@ -7,9 +7,12 @@
 //! * [`redact`]: shortens addresses and removes tokens before anything is
 //!   written to a log file.
 //!
-//! Phase 1 stores no secrets: payout addresses are public and API tokens
-//! live only for one session. Windows DPAPI storage arrives with the first
-//! feature that needs a stored secret (ASIC credentials, Phase 2).
+//! * [`dpapi`]: Windows DPAPI encryption for the one stored secret, an
+//!   optional pool password. Payout addresses are public, API tokens live
+//!   for one session, and seed phrases and private keys are never
+//!   accepted at all.
+
+pub mod dpapi;
 
 use mining_core::UnixSeconds;
 use std::collections::hash_map::RandomState;
@@ -63,6 +66,8 @@ pub enum AuditAction {
     AsicRemoved,
     AsicPoolChanged,
     NetworkScanned,
+    /// Smart Mining moved a running session to another coin.
+    SessionSwitched,
 }
 
 impl AuditAction {
@@ -89,6 +94,7 @@ impl AuditAction {
             AuditAction::AsicRemoved => "asic_removed",
             AuditAction::AsicPoolChanged => "asic_pool_changed",
             AuditAction::NetworkScanned => "network_scanned",
+            AuditAction::SessionSwitched => "session_switched",
         }
     }
 }

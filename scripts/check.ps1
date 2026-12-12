@@ -15,7 +15,13 @@ try {
 } finally { Pop-Location }
 
 Step "Rust tests" { cargo test --workspace }
-Step "Clippy" { cargo clippy --workspace --all-targets }
+Step "Clippy" { cargo clippy --workspace --all-targets -- -D warnings }
 Step "Schema tests" { python tests\database\test_schema.py }
+
+if (Get-Command cargo-audit -ErrorAction SilentlyContinue) {
+    Step "Dependency audit (RustSec)" { cargo audit }
+} else {
+    Write-Host "`n(skipping cargo audit: install it with 'cargo install cargo-audit')" -ForegroundColor Yellow
+}
 
 Write-Host "`nAll checks passed." -ForegroundColor Green

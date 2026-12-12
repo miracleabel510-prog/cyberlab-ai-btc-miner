@@ -20,7 +20,7 @@ pub mod status;
 
 pub use api::{ApiError, PoolAction, DEFAULT_PORT};
 pub use network::{parse_subnet, resolve_local, scan, Found};
-pub use status::{read_status, AsicPool, AsicStatus};
+pub use status::{read_status, AsicPool, AsicStatus, DeviceReading};
 
 #[cfg(test)]
 mod tests {

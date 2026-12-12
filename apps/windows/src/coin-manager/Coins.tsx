@@ -1,3 +1,4 @@
+import { BACKEND_NAME } from "../api";
 import { useAppData } from "../AppData";
 import { Card, PageHead, Pill } from "../components/ui";
 import { STATUS_TEXT, STATUS_TONE } from "../format";
@@ -36,6 +37,12 @@ export function Coins() {
                   </td>
                   <td>
                     <Pill tone={STATUS_TONE[c.status_here]}>{STATUS_TEXT[c.status_here]}</Pill>
+                    {c.backend_here && (
+                      <div className="faint">
+                        with {BACKEND_NAME[c.backend_here]}
+                        {c.dev_fee_percent != null ? ` (${c.dev_fee_percent}% fee)` : ""}
+                      </div>
+                    )}
                   </td>
                   <td className="notes">
                     {c.notes}

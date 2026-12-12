@@ -23,7 +23,7 @@ export function Hardware() {
     <>
       <PageHead
         title="Hardware"
-        intro="This computer's processors, detected with Windows' own tools and nvidia-smi. ASICs on your network are separate machines: add and monitor them on the ASICs page."
+        intro="This computer's processor and graphics cards, detected with Windows' own tools and nvidia-smi. GPU coins need an NVIDIA or AMD card with 4 GB of memory or more. ASICs on your network are separate machines: add and monitor them on the ASICs page."
         actions={
           <button className="btn" disabled={busy} onClick={() => void rescan()}>
             {busy ? "Scanning…" : "Scan again"}
@@ -48,7 +48,7 @@ export function Hardware() {
                   <th className="num">Threads</th>
                   <th className="num">Memory</th>
                   <th>Driver</th>
-                  <th>Can mine in Phase 1</th>
+                  <th>Can mine</th>
                 </tr>
               </thead>
               <tbody>
@@ -61,11 +61,14 @@ export function Hardware() {
                     <td className="num">{d.memory_mb ? `${(d.memory_mb / 1024).toFixed(1)} GB` : "—"}</td>
                     <td className="mono">{d.driver ?? "—"}</td>
                     <td>
-                      {d.compute === "cpu" ? (
-                        <Pill tone="warn">XMR (experimental)</Pill>
+                      {!d.usable_for_mining ? (
+                        <Pill tone="muted">No</Pill>
+                      ) : d.compute === "cpu" ? (
+                        <Pill tone="warn">XMR with XMRig</Pill>
                       ) : (
-                        <Pill tone="muted">GPU backends in Phase 3</Pill>
+                        <Pill tone="warn">RVN, ETC, ERG with {d.vendor === "NVIDIA" ? "T-Rex" : "TeamRedMiner"}</Pill>
                       )}
+                      {d.note && <div className="faint">{d.note}</div>}
                     </td>
                   </tr>
                 ))}

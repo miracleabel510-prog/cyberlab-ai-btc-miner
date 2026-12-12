@@ -11,10 +11,17 @@
 //!
 //! Every external command runs with a timeout, and the parsers are pure
 //! functions tested against captured output.
+//!
+//! A GPU only counts as mining hardware if a supported backend drives it
+//! (NVIDIA or AMD) and it has enough memory for a DAG. Integrated Intel
+//! graphics, for example, are listed but marked unusable, so the app never
+//! offers GPU coins on a laptop that cannot mine them.
 
 pub mod system;
+pub mod telemetry;
 
 pub use system::{read_system, SystemReadings};
+pub use telemetry::{parse_nvidia_telemetry, read_nvidia_telemetry, GpuTelemetry};
 
 use mining_core::ComputeClass;
 use std::process::{Command, Stdio};
@@ -31,6 +38,41 @@ pub struct Device {
     pub threads: Option<u32>,
     pub memory_mb: Option<u64>,
     pub driver: Option<String>,
+    /// Whether a supported backend can mine on this device.
+    pub usable_for_mining: bool,
+    /// Why a device cannot be used, or a caution about it.
+    pub note: Option<String>,
+}
+
+/// GPUs with less memory cannot hold the KAWPOW, Etchash or Autolykos v2
+/// data sets.
+pub const MIN_GPU_MEMORY_MB: u64 = 4000;
+
+impl Device {
+    /// Fill `usable_for_mining` and `note` from the other fields.
+    pub fn assessed(mut self) -> Self {
+        let (usable, note) = match self.compute {
+            ComputeClass::Cpu => (true, None),
+            ComputeClass::Asic => (false, Some("ASICs mine on their own firmware; see the ASICs page".to_string())),
+            ComputeClass::Gpu => match self.vendor.as_str() {
+                "NVIDIA" | "AMD" => match self.memory_mb {
+                    Some(mb) if mb < MIN_GPU_MEMORY_MB => (
+                        false,
+                        Some(format!("{mb} MB of graphics memory is too little for GPU coins (4 GB or more needed)")),
+                    ),
+                    _ => (true, None),
+                },
+                "Intel" => (
+                    false,
+                    Some("Intel graphics are not supported by any GPU miner this app can run".to_string()),
+                ),
+                _ => (false, Some("no supported GPU miner for this graphics adapter".to_string())),
+            },
+        };
+        self.usable_for_mining = usable;
+        self.note = note;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -42,15 +84,24 @@ pub struct DetectionReport {
 }
 
 impl DetectionReport {
+    /// Hardware classes that can actually mine here.
     pub fn compute_classes(&self) -> Vec<ComputeClass> {
-        let mut classes: Vec<ComputeClass> = self.devices.iter().map(|d| d.compute).collect();
+        let mut classes: Vec<ComputeClass> =
+            self.devices.iter().filter(|d| d.usable_for_mining).map(|d| d.compute).collect();
         classes.sort();
         classes.dedup();
         classes
     }
 
     pub fn has(&self, class: ComputeClass) -> bool {
-        self.devices.iter().any(|d| d.compute == class)
+        self.devices.iter().any(|d| d.compute == class && d.usable_for_mining)
+    }
+
+    /// True if a usable GPU from this vendor ("NVIDIA" or "AMD") is present.
+    pub fn has_gpu_vendor(&self, vendor: &str) -> bool {
+        self.devices
+            .iter()
+            .any(|d| d.compute == ComputeClass::Gpu && d.usable_for_mining && d.vendor == vendor)
     }
 }
 
@@ -117,6 +168,8 @@ pub fn detect() -> DetectionReport {
         threads,
         memory_mb: None,
         driver: None,
+        usable_for_mining: true,
+        note: None,
     });
 
     let nvidia = match run_with_timeout(
@@ -209,7 +262,10 @@ pub fn parse_nvidia_smi(output: &str) -> Vec<Device> {
                 threads: None,
                 memory_mb: parts[2].parse().ok(),
                 driver: Some(parts[3].to_string()).filter(|s| !s.is_empty()),
-            })
+                usable_for_mining: false,
+                note: None,
+            }
+            .assessed())
         })
         .collect()
 }
@@ -239,7 +295,10 @@ pub fn parse_video_controllers(output: &str) -> Vec<Device> {
                 threads: None,
                 memory_mb,
                 driver,
-            })
+                usable_for_mining: false,
+                note: None,
+            }
+            .assessed())
         })
         .collect()
 }
@@ -295,6 +354,29 @@ mod tests {
         assert_eq!(d[1].vendor, "Intel");
         assert_eq!(d[1].memory_mb, Some(1024));
         assert_eq!(d[2].vendor, "NVIDIA");
+        assert!(d[0].usable_for_mining, "a discrete AMD card can mine");
+        assert!(!d[1].usable_for_mining, "Intel graphics cannot");
+        assert!(d[1].note.as_deref().unwrap().contains("Intel"));
+    }
+
+    #[test]
+    fn only_capable_gpus_count() {
+        // The laptop this app was first built for: Intel HD Graphics only.
+        let laptop = DetectionReport {
+            devices: parse_video_controllers("Intel(R) HD Graphics Family|134217728|20.19.15.4531\r\n"),
+            warnings: vec![],
+        };
+        assert!(!laptop.has(ComputeClass::Gpu));
+        assert!(laptop.compute_classes().is_empty());
+
+        let small = parse_nvidia_smi("0, NVIDIA GeForce GTX 1050, 2048, 551.86\n");
+        assert!(!small[0].usable_for_mining);
+        assert!(small[0].note.as_deref().unwrap().contains("2048 MB"));
+
+        let rig = DetectionReport { devices: parse_nvidia_smi("0, NVIDIA GeForce RTX 3060, 12288, 551.86\n"), warnings: vec![] };
+        assert!(rig.has(ComputeClass::Gpu));
+        assert!(rig.has_gpu_vendor("NVIDIA"));
+        assert!(!rig.has_gpu_vendor("AMD"));
     }
 
     #[test]

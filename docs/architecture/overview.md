@@ -4,12 +4,13 @@
 ┌────────────────────────────── Windows desktop app (Tauri 2) ──────────────────────────────┐
 │ React + TypeScript UI ──invoke──► commands.rs ──► Controller ──► session-manager (state)   │
 │                                        │              │                                    │
-│                                        ▼              ├──► mining-orchestrator ──► XMRig   │
-│                                      db.rs (SQLite)   │        (hash-pinned, supervised)   │
-│                                                       ├──► performance-monitor ◄── 127.0.0.1│
-│                                                       ├──► pool-manager / wallet-manager   │
-│                                                       └──► algorithm-registry              │
-│  smart-mining ◄── profitability-engine ◄── market snapshots (manual now, feeds in Phase 5)  │
+│                                        ▼              ├──► mining-orchestrator ──► XMRig / T-Rex /│
+│                                      db.rs (SQLite)   │     (locked hash check,    TeamRedMiner│
+│                                                       │      Job Object)                       │
+│                                                       ├──► performance-monitor ◄── 127.0.0.1  │
+│                                                       ├──► pool-manager / wallet-manager      │
+│                                                       └──► algorithm-registry                 │
+│  smart-mining (plan, decide) ◄── profitability-engine ◄── market-data (live, keyless)       │
 └─────────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -26,18 +27,35 @@
 | Smart Mining | `crates/smart-mining` |
 | Profitability engine | `crates/profitability-engine` |
 | Wallet Manager | `crates/wallet-manager` |
-| Performance Monitor | `crates/performance-monitor` + `xmrig_api.rs` |
+| Performance Monitor | `crates/performance-monitor` (XMRig, T-Rex and TeamRedMiner stats, limits, guards) + `live_stats.rs` |
 | Session Manager | `crates/session-manager` |
 | Reporting | SQL in `db.rs` (`list_sessions`, metrics, shares) and the History page |
-| Security Manager | `crates/security-manager`, plus hash pinning in the orchestrator |
-| (shared) | `crates/hashes`: SHA-256 and Keccak-256 used by the orchestrator and wallet manager |
+| Security Manager | `crates/security-manager` (audit, tokens, redaction, DPAPI), plus locked hash checks and Job Objects in the orchestrator |
+| Update mechanism | `updates.rs`: notify-only check against GitHub releases |
+| (shared) | `crates/hashes`: SHA-256, Keccak-256 and BLAKE2b-256 used by the orchestrator and wallet manager |
 
 The plan's top-level `algorithms/`, `hardware/` and `protocols/` folders are
-not created yet. Hashing is delegated to external backends, so there is no
-kernel code to put there. ASIC support lives in `crates/asic-manager`, because
-ASICs are reached over the cgminer API rather than device drivers. GPU backend
-adapters (Phase 3) and a native Stratum client (needed for Stratum V2 and for
-detecting in-flight shares) will add those folders when they have content.
+not created. Hashing is delegated to external backends, so there is no kernel
+code to put there; GPU backend adapters live in `mining-orchestrator/src/gpu.rs`
+(command lines) and `performance-monitor/src/miner_stats.rs` (statistics).
+ASIC support lives in `crates/asic-manager`, because ASICs are reached over
+the cgminer API rather than device drivers. A native Stratum client (needed
+for Stratum V2 and for detecting in-flight shares) would add `protocols/`.
+
+## Smart Mining flow
+
+1. The user picks coins (each with a pool and payout address) and presses
+   Start Smart Mining. Live data is fetched if older than 15 minutes.
+2. `smart_mining::plan` builds one candidate per coin: hashrate measured on
+   this machine (30-day average) or typed by the user, power from Settings,
+   pool fee, and the backend's developer fee; then `rank` and `decide`.
+3. The controller starts the winner as a normal session (every start check
+   applies) in Smart mode.
+4. Every 5 minutes the background monitor re-plans with the running coin's
+   live hashrate. `Switch` stops the worker, closes the session record, runs
+   every start check for the new coin and starts it under a new record
+   (`BeginSwitch` → `SwitchCompleted`, or `SwitchFailed` → stopped with a
+   notice). `Stop` ends the session with an explanation.
 
 ## ASICs
 

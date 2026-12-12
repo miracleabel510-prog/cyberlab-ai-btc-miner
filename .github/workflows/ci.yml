@@ -3,10 +3,20 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CORE_CRATES: >-
+    -p mining-core -p hashes -p json-lite -p algorithm-registry -p session-manager -p profitability-engine
+    -p smart-mining -p pool-manager -p wallet-manager -p hardware-manager
+    -p mining-orchestrator -p performance-monitor -p security-manager -p asic-manager -p market-data
 
 jobs:
   core:
@@ -19,25 +29,27 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Test core crates
-        run: >
-          cargo test
-          -p mining-core -p hashes -p json-lite -p algorithm-registry -p session-manager -p profitability-engine
-          -p smart-mining -p pool-manager -p wallet-manager -p hardware-manager
-          -p mining-orchestrator -p performance-monitor -p security-manager -p asic-manager -p market-data
-          --all-features
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test $CORE_CRATES --all-features 2>&1 | tee test.log
       - name: Clippy (core crates, warnings are errors)
-        run: >
-          cargo clippy --all-targets --all-features
-          -p mining-core -p hashes -p json-lite -p algorithm-registry -p session-manager -p profitability-engine
-          -p smart-mining -p pool-manager -p wallet-manager -p hardware-manager
-          -p mining-orchestrator -p performance-monitor -p security-manager -p asic-manager -p market-data
-          -- -D warnings
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo clippy --all-targets --all-features $CORE_CRATES -- -D warnings 2>&1 | tee clippy.log
       - name: Schema tests
         run: python tests/database/test_schema.py -v
+      - name: Explain failures
+        if: failure()
+        run: python3 .github/scripts/annotate.py test.log clippy.log
 
   desktop:
     name: Desktop app (Windows)
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,14 +64,24 @@ jobs:
         run: npm install
       - name: Type-check and build UI
         working-directory: apps/windows
-        run: npm run build
+        run: |
+          set -o pipefail
+          npm run build 2>&1 | tee ../../ui.log
+      # Includes the Windows-only tests: Job Object supervision, the
+      # write-denying lock used for verified launches, and DPAPI.
       - name: Test workspace
-        run: cargo test --workspace
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets
+        run: |
+          set -o pipefail
+          cargo test --workspace 2>&1 | tee test.log
+      - name: Clippy (warnings are errors)
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee clippy.log
       - name: Build installer
         working-directory: apps/windows
-        run: npm run tauri build
+        run: |
+          set -o pipefail
+          npm run tauri build 2>&1 | tee ../../bundle.log
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installers
@@ -67,3 +89,65 @@ jobs:
             target/release/bundle/nsis/*.exe
             target/release/bundle/msi/*.msi
           if-no-files-found: warn
+      - name: Explain failures
+        if: failure()
+        run: python .github/scripts/annotate.py ui.log test.log clippy.log bundle.log
+
+  supply-chain:
+    name: Dependency audit and SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Resolve lock files
+        run: |
+          [ -f Cargo.lock ] || cargo generate-lockfile
+          cd apps/windows && npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - name: Audit Rust dependencies (RustSec)
+        run: |
+          cargo audit --json > cargo-audit.json || true
+          python3 .github/scripts/audit_report.py cargo cargo-audit.json
+      - name: Audit UI dependencies shipped in the app (npm)
+        if: always()
+        working-directory: apps/windows
+        run: |
+          npm audit --omit=dev --json > ../../npm-audit.json || true
+          python3 ../../.github/scripts/audit_report.py npm ../../npm-audit.json
+      - name: Software bill of materials (SPDX)
+        if: always()
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: supply-chain
+          path: |
+            sbom.spdx.json
+            cargo-audit.json
+            npm-audit.json
+            Cargo.lock
+            apps/windows/package-lock.json
+          if-no-files-found: warn
+
+  live-data:
+    name: Live market data sources (informational)
+    runs-on: ubuntu-latest
+    # The third-party services can be down or rate-limited; this job reports
+    # changed reply formats without blocking the build.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch every live source and parse it
+        run: cargo test -p market-data --test live -- --ignored --nocapture

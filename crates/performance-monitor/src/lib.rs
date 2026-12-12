@@ -5,16 +5,19 @@
 //! * [`ResourceLimits`]: thermal and power safeguards evaluated against
 //!   each sample. A breach makes the controller stop the session.
 //! * [`guards`]: free memory, battery and idle-time rules for laptops.
+//! * [`miner_stats`]: live statistics from the GPU backends.
 
 pub mod guards;
+pub mod miner_stats;
 
 use mining_core::UnixSeconds;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::time::Duration;
 
-/// GET `path` from `127.0.0.1:port` with a bearer token. Returns the body
-/// of a 200 response. Never connects anywhere but loopback.
+/// GET `path` from `127.0.0.1:port`, with a bearer token unless the token
+/// is empty. Returns the body of a 200 response. Never connects anywhere
+/// but loopback.
 pub fn local_http_get(port: u16, path: &str, bearer_token: &str, timeout: Duration) -> Result<String, String> {
     if !path.starts_with('/') || path.contains(['\r', '\n', ' ']) {
         return Err("invalid path".into());
@@ -27,8 +30,13 @@ pub fn local_http_get(port: u16, path: &str, bearer_token: &str, timeout: Durati
     stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
     stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
 
+    let auth = if bearer_token.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {bearer_token}\r\n")
+    };
     let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer_token}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth}Accept: application/json\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(request.as_bytes()).map_err(|e| e.to_string())?;
 

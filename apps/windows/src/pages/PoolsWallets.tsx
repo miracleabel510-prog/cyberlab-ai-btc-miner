@@ -20,6 +20,10 @@ export function PoolsWallets() {
   const [pools, setPools] = useState<PoolRecord[]>([]);
   const [wallets, setWallets] = useState<WalletRecord[]>([]);
   const [pool, setPool] = useState<PoolInput>(emptyPool("XMR"));
+  // The stored password is never shown; this only holds a new one.
+  const [password, setPassword] = useState("");
+  const [clearPassword, setClearPassword] = useState(false);
+  const editingHasPassword = pool.id != null && pools.find((p) => p.id === pool.id)?.has_password;
   const [wallet, setWallet] = useState<{ coin: CoinId; label: string; address: string }>({ coin: "XMR", label: "", address: "" });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -53,7 +57,7 @@ export function PoolsWallets() {
     <>
       <PageHead
         title="Pools & payouts"
-        intro="Where to mine and where earnings go. Pool addresses are validated strictly, and payout addresses are checked against the coin's format and checksum."
+        intro="Where to mine and where earnings go. Pool addresses are validated strictly, and payout addresses are checked against the coin's format and checksum. Only public payout addresses are accepted: never enter a seed phrase or private key."
       />
       {error && <Banner kind="bad" onClose={() => setError(null)}>{error}</Banner>}
 
@@ -71,10 +75,22 @@ export function PoolsWallets() {
                     )}
                   </div>
                   <div className="meta mono">{p.url}</div>
-                  <div className="meta">worker {p.worker_name} · fee {p.pool_fee_percent}% · priority {p.priority}</div>
+                  <div className="meta">
+                    worker {p.worker_name} · fee {p.pool_fee_percent}% · priority {p.priority}
+                    {p.has_password ? " · password stored encrypted" : ""}
+                  </div>
                 </div>
                 <div className="actions">
-                  <button className="btn small" onClick={() => setPool({ ...p })}>Edit</button>
+                  <button
+                    className="btn small"
+                    onClick={() => {
+                      setPool({ ...p });
+                      setPassword("");
+                      setClearPassword(false);
+                    }}
+                  >
+                    Edit
+                  </button>
                   <button className="btn small danger" disabled={busy} onClick={() => void act(() => api.deletePool(p.id), setPools)}>
                     Delete
                   </button>
@@ -106,6 +122,30 @@ export function PoolsWallets() {
               <NumberInput value={pool.priority} step={1} onChange={(v) => setPool({ ...pool, priority: Math.round(v ?? 0) })} />
             </Field>
           </div>
+          <Field
+            label="Pool password (optional)"
+            help={
+              editingHasPassword
+                ? "A password is stored, encrypted with Windows for your account only. Type a new one to replace it."
+                : "Most pools don't need one. Stored encrypted with Windows (DPAPI) for your account only, never shown again."
+            }
+          >
+            <input
+              type="password"
+              autoComplete="off"
+              value={password}
+              maxLength={128}
+              disabled={clearPassword}
+              placeholder={editingHasPassword ? "•••••• (unchanged)" : ""}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </Field>
+          {editingHasPassword && (
+            <label className="check">
+              <input type="checkbox" checked={clearPassword} onChange={(e) => setClearPassword(e.target.checked)} />
+              <span>Remove the stored password</span>
+            </label>
+          )}
           <label className="check">
             <input type="checkbox" checked={pool.allow_private_host} onChange={(e) => setPool({ ...pool, allow_private_host: e.target.checked })} />
             <span>
@@ -117,11 +157,32 @@ export function PoolsWallets() {
             <button
               className="btn primary"
               disabled={busy || !pool.label.trim() || !pool.url.trim()}
-              onClick={() => void act(() => api.savePool(pool), (p) => { setPools(p); setPool(emptyPool(pool.coin)); })}
+              onClick={() =>
+                void act(
+                  () => api.savePool({ ...pool, password: clearPassword ? "" : password ? password : undefined }),
+                  (p) => {
+                    setPools(p);
+                    setPool(emptyPool(pool.coin));
+                    setPassword("");
+                    setClearPassword(false);
+                  },
+                )
+              }
             >
               {pool.id ? "Save changes" : "Add pool"}
             </button>
-            {pool.id && <button className="btn ghost" onClick={() => setPool(emptyPool(pool.coin))}>Cancel</button>}
+            {pool.id && (
+              <button
+                className="btn ghost"
+                onClick={() => {
+                  setPool(emptyPool(pool.coin));
+                  setPassword("");
+                  setClearPassword(false);
+                }}
+              >
+                Cancel
+              </button>
+            )}
           </div>
         </Card>
 

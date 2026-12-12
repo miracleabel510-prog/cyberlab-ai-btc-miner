@@ -4,7 +4,13 @@
 //! * hashrate fields are `<K|M|G|T|P>HS <window>` (cgminer uses `MHS 5s`,
 //!   many ASIC firmwares `GHS 5s`); all are converted to H/s;
 //! * temperatures are any numeric `temp…` field in `stats`, or
-//!   `Temperature` in `devs`; fans are numeric `fan…` fields.
+//!   `Temperature` in `devs`; fans are numeric `fan…` fields;
+//! * `devs` also gives one reading per device (GPU or hash board):
+//!   hashrate, temperature, fan percent and, where reported, power (any
+//!   numeric `…power…` field that is not a setting such as `Powertune`).
+//!
+//! TeamRedMiner (AMD GPUs) serves the same sgminer-style API, so the GPU
+//! controller reads it with this module too.
 
 use crate::api::{self, ApiError, Query};
 use crate::json::Json;
@@ -24,6 +30,19 @@ pub struct AsicPool {
     pub rejected: u64,
 }
 
+/// One device from `devs`: a GPU, or an ASIC hash board.
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DeviceReading {
+    pub index: u32,
+    pub name: Option<String>,
+    /// H/s, shortest window reported.
+    pub hashrate: Option<f64>,
+    pub temperature_c: Option<f64>,
+    pub fan_percent: Option<f64>,
+    pub power_w: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AsicStatus {
@@ -40,6 +59,10 @@ pub struct AsicStatus {
     pub pools: Vec<AsicPool>,
     pub max_temp_c: Option<f64>,
     pub fans_rpm: Vec<u32>,
+    /// Per-device readings from `devs`.
+    pub devices: Vec<DeviceReading>,
+    /// Sum of device power, when every device reports it.
+    pub power_w: Option<f64>,
     /// Sections that could not be read; the status is still usable.
     pub warnings: Vec<String>,
 }
@@ -63,6 +86,9 @@ fn rate_key(key: &str) -> Option<(f64, &str)> {
     Some((prefix_factor(prefix)?, window))
 }
 
+/// Windows accepted as "current" hashrate, shortest first.
+const NOW_WINDOWS: [&str; 6] = ["5s", "10s", "30s", "1m", "5m", "15m"];
+
 fn section<'a>(reply: &'a Json, name: &str) -> Option<&'a Json> {
     reply.get(name).and_then(|s| s.at(0))
 }
@@ -79,7 +105,7 @@ pub fn apply_summary(status: &mut AsicStatus, reply: &Json) {
         }
     }
     let find = |w: &str| rates.iter().find(|(win, _)| *win == w).map(|(_, v)| *v);
-    status.hashrate_now = ["5s", "1m", "5m", "15m"].iter().find_map(|w| find(w));
+    status.hashrate_now = NOW_WINDOWS.iter().find_map(|w| find(w));
     status.hashrate_avg = find("av");
     status.accepted = s.get("Accepted").and_then(Json::as_u64);
     status.rejected = s.get("Rejected").and_then(Json::as_u64);
@@ -134,12 +160,51 @@ pub fn apply_stats(status: &mut AsicStatus, reply: &Json) {
     status.fans_rpm = fans;
 }
 
+fn is_power_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.contains("power") && !["tune", "limit", "target", "mode", "state"].iter().any(|x| k.contains(x))
+}
+
 pub fn apply_devs(status: &mut AsicStatus, reply: &Json) {
-    for dev in reply.get("DEVS").map(Json::as_array).unwrap_or_default() {
-        if let Some(t) = dev.get("Temperature").and_then(Json::as_f64).filter(|t| *t > 0.0 && *t < 150.0) {
+    let mut devices = Vec::new();
+    for (i, dev) in reply.get("DEVS").map(Json::as_array).unwrap_or_default().iter().enumerate() {
+        let temperature_c = dev.get("Temperature").and_then(Json::as_f64).filter(|t| *t > 0.0 && *t < 150.0);
+        if let Some(t) = temperature_c {
             status.max_temp_c = Some(status.max_temp_c.map_or(t, |m| m.max(t)));
         }
+        let mut rates: Vec<(&str, f64)> = Vec::new();
+        let mut power_w = None;
+        for (key, value) in dev.as_object() {
+            let Some(v) = value.as_f64() else { continue };
+            if let Some((factor, window)) = rate_key(key) {
+                rates.push((window, v * factor));
+            } else if is_power_key(key) && v > 0.0 && v < 5000.0 {
+                power_w = Some(v);
+            }
+        }
+        let hashrate = NOW_WINDOWS
+            .iter()
+            .find_map(|w| rates.iter().find(|(win, _)| win == w).map(|(_, v)| *v))
+            .or_else(|| rates.iter().find(|(win, _)| *win == "av").map(|(_, v)| *v));
+        let index = ["GPU", "ASC", "PGA", "ID"]
+            .iter()
+            .find_map(|k| dev.get(k).and_then(Json::as_u64))
+            .unwrap_or(i as u64) as u32;
+        devices.push(DeviceReading {
+            index,
+            name: dev.get("Name").and_then(Json::as_str).map(String::from),
+            hashrate,
+            temperature_c,
+            fan_percent: dev.get("Fan Percent").and_then(Json::as_f64).filter(|f| (0.0..=100.0).contains(f)),
+            power_w,
+        });
     }
+    status.power_w = if !devices.is_empty() && devices.iter().all(|d| d.power_w.is_some()) {
+        Some(devices.iter().filter_map(|d| d.power_w).sum())
+    } else {
+        None
+    };
+    status.devices = devices;
 }
 
 pub fn apply_version(status: &mut AsicStatus, reply: &Json) {
@@ -178,4 +243,53 @@ pub fn read_status(addr: SocketAddr, timeout: Duration) -> Result<AsicStatus, Ap
         }
     }
     Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Shaped like sgminer 5.5 output as served by TeamRedMiner for two AMD
+    /// GPUs (synthetic values).
+    const DEVS: &str = r#"{"STATUS":[{"STATUS":"S","Msg":"2 GPU(s)"}],"DEVS":[
+        {"GPU":0,"Enabled":"Y","Status":"Alive","Temperature":64.0,"Fan Speed":1800,"Fan Percent":55,
+         "GPU Activity":100,"Powertune":0,"KHS av":22100.5,"KHS 30s":22300.0,"GPU Power":118.0},
+        {"GPU":1,"Enabled":"Y","Status":"Alive","Temperature":71.0,"Fan Percent":62,
+         "KHS av":21000.0,"KHS 30s":20950.0,"GPU Power":121.5}
+    ],"id":1}"#;
+
+    #[test]
+    fn reads_gpu_devices() {
+        let mut s = AsicStatus::default();
+        apply_devs(&mut s, &crate::json::parse(DEVS).unwrap());
+        assert_eq!(s.devices.len(), 2);
+        assert_eq!(s.devices[0].index, 0);
+        assert_eq!(s.devices[0].hashrate, Some(22_300_000.0));
+        assert_eq!(s.devices[0].fan_percent, Some(55.0));
+        assert_eq!(s.devices[1].power_w, Some(121.5));
+        assert_eq!(s.power_w, Some(239.5));
+        assert_eq!(s.max_temp_c, Some(71.0));
+    }
+
+    #[test]
+    fn power_settings_are_not_readings() {
+        assert!(is_power_key("GPU Power"));
+        assert!(is_power_key("power"));
+        assert!(!is_power_key("Powertune"));
+        assert!(!is_power_key("Power Limit"));
+        let one = r#"{"DEVS":[{"GPU":0,"Temperature":60,"KHS 30s":1.0},{"GPU":1,"Temperature":61,"KHS 30s":1.0,"Power":90}]}"#;
+        let mut s = AsicStatus::default();
+        apply_devs(&mut s, &crate::json::parse(one).unwrap());
+        assert_eq!(s.power_w, None, "a total needs every device");
+    }
+
+    #[test]
+    fn thirty_second_window_counts_as_current() {
+        let summary = r#"{"SUMMARY":[{"KHS av":100.0,"KHS 30s":120.0,"Accepted":5,"Rejected":1,"Elapsed":600}]}"#;
+        let mut s = AsicStatus::default();
+        apply_summary(&mut s, &crate::json::parse(summary).unwrap());
+        assert_eq!(s.hashrate_now, Some(120_000.0));
+        assert_eq!(s.hashrate_avg, Some(100_000.0));
+        assert_eq!((s.accepted, s.rejected), (Some(5), Some(1)));
+    }
 }

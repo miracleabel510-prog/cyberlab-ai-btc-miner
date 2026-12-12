@@ -1,7 +1,12 @@
 //! User settings, stored as JSON in `app_settings`.
 
+use mining_core::{BackendKind, CoinId, ComputeClass};
 use performance_monitor::guards::{GuardSettings, RandomxMode};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Free memory a GPU miner itself needs; the data set lives on the card.
+pub const GPU_REQUIRED_FREE_MB: u64 = 800;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +39,20 @@ pub struct Settings {
     /// While mining, check live prices every 15 minutes and stop if the
     /// current coin loses money after electricity and fees.
     pub auto_stop_unprofitable: bool,
+    /// Path of a trusted T-Rex executable (NVIDIA).
+    pub trex_path: Option<String>,
+    /// Path of a trusted TeamRedMiner executable (AMD).
+    pub teamredminer_path: Option<String>,
+    /// Measured or estimated wall power while GPU mining, in watts.
+    pub gpu_power_watts: f64,
+    /// Stop a GPU session if the cards together draw more than this.
+    pub max_gpu_power_watts: Option<f64>,
+    /// The user's own hashrate per coin (H/s) for Smart Mining, used until
+    /// the app has measured one.
+    pub smart_hashrates: BTreeMap<CoinId, f64>,
+    /// Ask GitHub for a newer release when the app opens. Off by default;
+    /// the Settings page has a button to check by hand.
+    pub check_updates_on_start: bool,
 }
 
 impl Default for Settings {
@@ -56,6 +75,12 @@ impl Default for Settings {
             mine_only_when_idle: false,
             idle_minutes: 5,
             auto_stop_unprofitable: false,
+            trex_path: None,
+            teamredminer_path: None,
+            gpu_power_watts: 150.0,
+            max_gpu_power_watts: None,
+            smart_hashrates: BTreeMap::new(),
+            check_updates_on_start: false,
         }
     }
 }
@@ -96,15 +121,61 @@ impl Settings {
                 return Err("temperature limit must be between 40 and 110 °C".into());
             }
         }
+        if !(finite_non_negative(self.gpu_power_watts) && self.gpu_power_watts <= 5000.0) {
+            return Err("GPU power must be between 0 and 5000 W".into());
+        }
+        if let Some(max) = self.max_gpu_power_watts {
+            if !(max.is_finite() && max > 0.0 && max <= 5000.0) {
+                return Err("GPU power limit must be between 1 and 5000 W".into());
+            }
+        }
+        for (coin, h) in &self.smart_hashrates {
+            if !finite_non_negative(*h) {
+                return Err(format!("your {coin} hashrate must be zero or more"));
+            }
+        }
         Ok(())
     }
 
-    pub fn guard_settings(&self) -> GuardSettings {
+    /// Resource guards for the miner that is (or will be) running.
+    pub fn guard_settings_for(&self, backend: BackendKind) -> GuardSettings {
         GuardSettings {
-            required_free_mb: self.randomx_mode.required_free_mb(),
+            required_free_mb: match backend.compute() {
+                ComputeClass::Cpu => self.randomx_mode.required_free_mb(),
+                _ => GPU_REQUIRED_FREE_MB,
+            },
             pause_on_battery: self.pause_on_battery,
             mine_only_when_idle: self.mine_only_when_idle,
             idle_minutes: self.idle_minutes,
+        }
+    }
+
+    /// Guards for the CPU miner, which needs the most memory.
+    pub fn guard_settings(&self) -> GuardSettings {
+        self.guard_settings_for(BackendKind::Xmrig)
+    }
+
+    pub fn backend_path(&self, backend: BackendKind) -> Option<&str> {
+        match backend {
+            BackendKind::Xmrig => self.xmrig_path.as_deref(),
+            BackendKind::Trex => self.trex_path.as_deref(),
+            BackendKind::Teamredminer => self.teamredminer_path.as_deref(),
+        }
+    }
+
+    pub fn set_backend_path(&mut self, backend: BackendKind, path: Option<String>) {
+        match backend {
+            BackendKind::Xmrig => self.xmrig_path = path,
+            BackendKind::Trex => self.trex_path = path,
+            BackendKind::Teamredminer => self.teamredminer_path = path,
+        }
+    }
+
+    /// Wall power while this backend mines.
+    pub fn power_watts_for(&self, backend: BackendKind) -> f64 {
+        match backend.compute() {
+            ComputeClass::Cpu => self.cpu_power_watts,
+            _ => self.gpu_power_watts,
         }
     }
 
@@ -131,6 +202,9 @@ mod tests {
             Settings { electricity_price_per_kwh: f64::NAN, ..Settings::default() },
             Settings { max_temperature_c: Some(200.0), ..Settings::default() },
             Settings { idle_minutes: 0, ..Settings::default() },
+            Settings { gpu_power_watts: -1.0, ..Settings::default() },
+            Settings { max_gpu_power_watts: Some(0.0), ..Settings::default() },
+            Settings { smart_hashrates: [(CoinId::Rvn, f64::INFINITY)].into_iter().collect(), ..Settings::default() },
         ];
         for s in bad {
             assert!(s.validate().is_err(), "{s:?}");
@@ -144,5 +218,29 @@ mod tests {
         assert_eq!(s.cpu_threads_percent, 50);
         assert_eq!(s.randomx_mode, RandomxMode::Auto);
         assert!(s.pause_on_battery);
+        assert!(!s.check_updates_on_start);
+        assert_eq!(s.gpu_power_watts, 150.0);
+    }
+
+    #[test]
+    fn per_backend_values() {
+        let mut s = Settings::default();
+        s.set_backend_path(BackendKind::Trex, Some("C:\\m\\t-rex.exe".into()));
+        assert_eq!(s.backend_path(BackendKind::Trex), Some("C:\\m\\t-rex.exe"));
+        assert_eq!(s.backend_path(BackendKind::Teamredminer), None);
+        assert_eq!(s.power_watts_for(BackendKind::Trex), 150.0);
+        assert_eq!(s.power_watts_for(BackendKind::Xmrig), 65.0);
+        assert_eq!(s.guard_settings_for(BackendKind::Trex).required_free_mb, GPU_REQUIRED_FREE_MB);
+        assert!(s.guard_settings().required_free_mb > GPU_REQUIRED_FREE_MB);
+    }
+
+    #[test]
+    fn smart_hashrates_round_trip_as_json() {
+        let mut s = Settings::default();
+        s.smart_hashrates.insert(CoinId::Etc, 61.5e6);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""ETC":61500000"#), "{json}");
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s);
     }
 }

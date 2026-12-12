@@ -127,6 +127,44 @@ class SchemaTests(unittest.TestCase):
         db.execute("DELETE FROM asic_devices WHERE id = ?", (asic,))
         self.assertEqual(db.execute("SELECT COUNT(*) FROM asic_samples").fetchone()[0], 0)
 
+    def test_gpu_backends_and_pool_passwords(self):
+        db = fresh_db()
+        sha = "b" * 64
+        for backend in ("xmrig", "trex", "teamredminer"):
+            db.execute(
+                "INSERT INTO backend_binaries (backend, path, sha256, size_bytes, trusted_at) VALUES (?, 'p', ?, 1, 0)",
+                (backend, sha),
+            )
+        with self.assertRaises(sqlite3.IntegrityError):
+            db.execute(
+                "INSERT INTO backend_binaries (backend, path, sha256, size_bytes, trusted_at) VALUES ('lolminer', 'q', ?, 1, 0)",
+                (sha,),
+            )
+        pool = db.execute(
+            "INSERT INTO mining_pools (coin, label, url, worker_name, created_at, updated_at, password_dpapi)"
+            " VALUES ('XMR', 'p', 'u', 'w', 0, 0, X'01020304')"
+        ).lastrowid
+        self.assertEqual(db.execute("SELECT password_dpapi FROM mining_pools WHERE id = ?", (pool,)).fetchone()[0], b"\x01\x02\x03\x04")
+
+    def test_upgrade_keeps_trusted_backends(self):
+        """Rows trusted before 0003 survive the table rebuild."""
+        db = sqlite3.connect(":memory:")
+        db.execute("PRAGMA foreign_keys = ON")
+        before = [m for m in MIGRATIONS if m.name < "0003"]
+        after = [m for m in MIGRATIONS if m.name >= "0003"]
+        for path in before:
+            db.executescript(path.read_text(encoding="utf-8"))
+        db.execute(
+            "INSERT INTO backend_binaries (backend, path, sha256, size_bytes, trusted_at) VALUES ('xmrig', 'C:/x.exe', ?, 7, 3)",
+            ("c" * 64,),
+        )
+        for path in after:
+            db.executescript(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            db.execute("SELECT backend, path, size_bytes FROM backend_binaries").fetchall(),
+            [("xmrig", "C:/x.exe", 7)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

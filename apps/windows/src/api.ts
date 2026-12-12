@@ -18,6 +18,13 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 
 export type CoinId = "BTC" | "LTC" | "DOGE" | "XMR" | "RVN" | "ETC" | "ZEC" | "ERG";
 export type ComputeClass = "cpu" | "gpu" | "asic";
+export type BackendKind = "xmrig" | "trex" | "teamredminer";
+
+export const BACKEND_NAME: Record<BackendKind, string> = {
+  xmrig: "XMRig",
+  trex: "T-Rex",
+  teamredminer: "TeamRedMiner",
+};
 export type SupportStatus =
   | "supported_tested"
   | "supported_experimental"
@@ -41,25 +48,60 @@ export type SessionState =
   | { state: "stopping"; reason: StopReason }
   | { state: "failed"; reason: string };
 
+export interface GpuDeviceStats {
+  index: number;
+  name: string | null;
+  hashrate: number | null;
+  temperature_c: number | null;
+  power_w: number | null;
+  fan_percent: number | null;
+}
+
 export interface LiveStats {
   hashrate_10s: number | null;
   hashrate_60s: number | null;
   hashrate_15m: number | null;
+  hashrate_long: number | null;
   shares_accepted: number;
   shares_rejected: number;
   pool: string | null;
   algo: string | null;
   backend_version: string | null;
   uptime_secs: number | null;
+  devices: GpuDeviceStats[];
+  max_temperature_c: number | null;
+  power_watts: number | null;
+}
+
+export interface SmartRow {
+  coin: CoinId;
+  gross_per_day: number;
+  electricity_per_day: number;
+  net_per_day: number;
+  hashrate_measured: boolean;
+}
+
+export interface SmartView {
+  coins: CoinId[];
+  evaluated_at: number | null;
+  next_evaluation_at: number | null;
+  last_switch_at: number | null;
+  decision: string | null;
+  ranking: SmartRow[];
+  missing: { coin: CoinId; reason: string }[];
 }
 
 export interface StatusView {
   state: SessionState;
   label: string;
   session_id: number | null;
+  mode: "manual" | "smart";
+  backend: BackendKind | null;
+  backend_fee_percent: number | null;
   worker_pid: number | null;
   worker_uptime_secs: number | null;
   live: LiveStats | null;
+  smart: SmartView | null;
   notice: string | null;
 }
 
@@ -71,6 +113,8 @@ export interface Device {
   threads: number | null;
   memory_mb: number | null;
   driver: string | null;
+  usable_for_mining: boolean;
+  note: string | null;
 }
 
 export interface DetectionReport {
@@ -96,6 +140,28 @@ export interface Settings {
   mine_only_when_idle: boolean;
   idle_minutes: number;
   auto_stop_unprofitable: boolean;
+  trex_path: string | null;
+  teamredminer_path: string | null;
+  gpu_power_watts: number;
+  max_gpu_power_watts: number | null;
+  smart_hashrates: Partial<Record<CoinId, number>>;
+  check_updates_on_start: boolean;
+}
+
+export interface UpdateInfo {
+  current: string;
+  latest: string | null;
+  newer: boolean;
+  url: string | null;
+  published_at: string | null;
+  checked_at: number;
+  error: string | null;
+}
+
+export interface MeasuredHashrate {
+  coin: CoinId;
+  hashrate: number;
+  samples: number;
 }
 
 export interface SystemReadings {
@@ -109,6 +175,7 @@ export interface SystemReadings {
 export interface SystemView {
   readings: SystemReadings;
   required_free_mb: number;
+  gpu_required_free_mb: number;
   randomx_mode: "auto" | "fast" | "light";
   blockers: string[];
 }
@@ -136,6 +203,7 @@ export interface Overview {
   hardware: DetectionReport | null;
   status: StatusView;
   log_path: string;
+  update: UpdateInfo | null;
 }
 
 export interface CoinView {
@@ -145,7 +213,7 @@ export interface CoinView {
   target_block_time_secs: number;
   viable_compute: ComputeClass[];
   integration: SupportStatus;
-  backend: "xmrig" | null;
+  backends: BackendKind[];
   merge_mined_with: CoinId | null;
   notes: string;
   algorithm_name: string;
@@ -153,6 +221,8 @@ export interface CoinView {
   status_here: SupportStatus;
   status_label: string;
   runnable: boolean;
+  backend_here: BackendKind | null;
+  dev_fee_percent: number | null;
 }
 
 export interface PoolRecord {
@@ -166,6 +236,7 @@ export interface PoolRecord {
   allow_private_host: boolean;
   consecutive_failures: number;
   cooldown_until: number | null;
+  has_password: boolean;
 }
 
 export interface PoolInput {
@@ -177,6 +248,8 @@ export interface PoolInput {
   priority: number;
   pool_fee_percent: number;
   allow_private_host: boolean;
+  /** undefined keeps the stored password, "" removes it. */
+  password?: string;
 }
 
 export interface WalletRecord {
@@ -189,12 +262,13 @@ export interface WalletRecord {
 }
 
 export interface BackendInspection {
+  backend: BackendKind;
   path: string;
   file_name: string;
   sha256: string;
   size_bytes: number;
   trusted: boolean;
-  looks_like_xmrig: boolean;
+  looks_like_expected: boolean;
 }
 
 export interface SessionRecord {
@@ -315,6 +389,15 @@ export interface AsicStatus {
   pools: AsicPool[];
   max_temp_c: number | null;
   fans_rpm: number[];
+  devices: {
+    index: number;
+    name: string | null;
+    hashrate: number | null;
+    temperature_c: number | null;
+    fan_percent: number | null;
+    power_w: number | null;
+  }[];
+  power_w: number | null;
   warnings: string[];
 }
 
@@ -350,6 +433,12 @@ export interface FoundMiner {
   miner: string | null;
 }
 
+export interface StartInput {
+  coin: CoinId;
+  pool_id: number;
+  wallet_id: number;
+}
+
 // --------------------------------------------------------------- commands
 
 export const api = {
@@ -365,10 +454,16 @@ export const api = {
   saveWallet: (input: { coin: CoinId; label: string; address: string }) =>
     call<WalletRecord[]>("save_wallet", { input }),
   deleteWallet: (id: number) => call<WalletRecord[]>("delete_wallet", { id }),
-  inspectBackend: (path: string) => call<BackendInspection>("inspect_backend", { path }),
-  trustBackend: (path: string, sha256: string) => call<Settings>("trust_backend", { path, sha256 }),
-  start: (input: { coin: CoinId; pool_id: number; wallet_id: number }) =>
-    call<StatusView>("start_session", { input }),
+  inspectBackend: (path: string, backend: BackendKind) =>
+    call<BackendInspection>("inspect_backend", { path, backend }),
+  trustBackend: (path: string, sha256: string, backend: BackendKind) =>
+    call<Settings>("trust_backend", { path, sha256, backend }),
+  forgetBackend: (backend: BackendKind) => call<Settings>("forget_backend", { backend }),
+  start: (input: StartInput) => call<StatusView>("start_session", { input }),
+  startSmart: (coins: StartInput[]) => call<StatusView>("start_smart_session", { input: { coins } }),
+  measuredHashrates: () => call<MeasuredHashrate[]>("measured_hashrates"),
+  checkForUpdates: () => call<UpdateInfo>("check_for_updates"),
+  openReleasePage: (url: string) => call<null>("open_release_page", { url }),
   pause: () => call<StatusView>("pause_session"),
   resume: () => call<StatusView>("resume_session"),
   stop: () => call<StatusView>("stop_session"),

@@ -1,5 +1,6 @@
-//! HTTPS client for live market data (Phase 5). Requests go only to the
-//! fixed public sources named in `market-data`, never to user input.
+//! HTTPS client for live market data (Phase 5) and the update check
+//! (Phase 7). Requests go only to fixed public addresses written in the
+//! code, never to user input.
 
 use std::time::Duration;
 
